@@ -1,31 +1,90 @@
 import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { Badge } from "@astryxdesign/core/Badge";
-import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
-import { Card } from "@astryxdesign/core/Card";
-import { Collapsible } from "@astryxdesign/core/Collapsible";
+import { Dialog } from "@astryxdesign/core/Dialog";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Heading } from "@astryxdesign/core/Heading";
 import { IconButton } from "@astryxdesign/core/IconButton";
-import { ProgressBar } from "@astryxdesign/core/ProgressBar";
-import { Step, Stepper } from "@astryxdesign/core/Stepper";
+import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
 import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 import * as stylex from "@stylexjs/stylex";
-import { Play, Square, X } from "lucide-react";
+import { Copy, Play, Square, Terminal, X } from "lucide-react";
 import { useState } from "react";
-import { STAGES } from "../../shared/schema";
 import type { Job, QueuedJob } from "../api";
 import { useCancelRender, useRemoveQueued } from "../queries";
 import { go } from "../route";
+import { toast } from "../toast";
 
 const s = stylex.create({
-  log: { display: "flex", flexDirection: "column-reverse", maxHeight: 260, overflowY: "auto", marginTop: "var(--spacing-2)" },
-  lines: { margin: 0, fontFamily: "var(--font-family-code)", fontSize: "var(--font-size-sm)", whiteSpace: "pre-wrap", wordBreak: "break-word" },
+  bar: {
+    position: "sticky",
+    top: 0,
+    zIndex: 20,
+    backgroundColor: "var(--color-background-card, #ffffff)",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "var(--color-border)",
+    borderRadius: "var(--radius-container)",
+    boxShadow: "0 4px 16px rgba(0, 0, 0, 0.08)",
+    overflow: "hidden",
+  },
+  row: {
+    paddingBlock: "var(--spacing-2)",
+    paddingInline: "var(--spacing-3)",
+  },
+  track: {
+    width: "100%",
+    height: 3,
+    backgroundColor: "var(--color-background-muted, #e5e7eb)",
+    overflow: "hidden",
+  },
+  fill: {
+    height: "100%",
+    backgroundColor: "var(--color-accent, #2563eb)",
+    transition: "width 240ms ease-out",
+  },
+  fillDone: {
+    backgroundColor: "var(--color-border-success, #16a34a)",
+  },
+  fillFailed: {
+    backgroundColor: "var(--color-error, #dc2626)",
+  },
+  queueRow: {
+    paddingBlock: "var(--spacing-1)",
+    paddingInline: "var(--spacing-3)",
+    borderTopWidth: 1,
+    borderTopStyle: "solid",
+    borderTopColor: "var(--color-border)",
+    backgroundColor: "var(--color-background-surface, #f8fafc)",
+  },
+  logBox: {
+    display: "flex",
+    flexDirection: "column-reverse",
+    maxHeight: "55vh",
+    overflowY: "auto",
+    padding: "var(--spacing-3)",
+    borderRadius: "var(--radius-element)",
+    backgroundColor: "var(--color-background-surface, #f8fafc)",
+  },
+  lines: {
+    margin: 0,
+    fontFamily: "var(--font-family-code)",
+    fontSize: "var(--font-size-xs)",
+    lineHeight: 1.5,
+    whiteSpace: "pre-wrap",
+    wordBreak: "break-word",
+  },
+  truncate: {
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
 });
 
 const STATE = {
-  running: { label: "Being made", variant: "info" },
+  running: { label: "Running", variant: "info" },
   done: { label: "Ready", variant: "success" },
   failed: { label: "Failed", variant: "error" },
   cancelled: { label: "Stopped", variant: "neutral" },
@@ -33,68 +92,120 @@ const STATE = {
 
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
 
-/** The render in progress, how the last one ended, and any queued shorts waiting next. */
+/** Slim top progress bar with granular status and an on-demand modal for full logs. */
 export function RenderProgress({ job, queue = [] }: { job: Job; queue?: QueuedJob[] }) {
   const cancel = useCancelRender();
   const removeQueued = useRemoveQueued();
   const [confirming, setConfirming] = useState(false);
-  const { stage, scene, scenes } = job.progress;
+  const [logOpen, setLogOpen] = useState(false);
+
   const running = job.state === "running";
-  const active = job.state === "done" ? STAGES.length : Math.max(stage - 1, 0);
-  const elapsed = ((job.finishedAt ?? Date.now()) - job.startedAt) / 1000;
-  const inScenes = running && stage === 2 && scene !== null && scenes !== null;
+  const elapsed = Math.max(0, ((job.finishedAt ?? Date.now()) - job.startedAt) / 1000);
+  const pct = job.state === "done" ? 100 : Math.max(running ? 2 : 0, Math.min(100, job.progress.percent ?? 0));
+  const stagePrefix = job.progress.stage > 0 && job.request.stage !== "voice" && job.request.stage !== "visuals" ? `Step ${job.progress.stage}/5 · ` : "";
+  const detailText =
+    job.state === "failed"
+      ? job.error || "Render failed"
+      : job.state === "done"
+        ? job.request.stage === "voice"
+          ? "Voiceover ready"
+          : job.request.stage === "visuals"
+            ? "Scene visuals ready"
+            : "Reel ready to watch"
+        : `${stagePrefix}${job.progress.detail || "Starting…"}`;
+
+  const canWatch = job.state === "done" && job.request.stage !== "voice" && job.request.stage !== "visuals" && Boolean(job.video);
+
+  const copyLog = () => {
+    navigator.clipboard.writeText(job.log.join("\n"));
+    toast.ok("Log copied to clipboard");
+  };
+
   return (
-    <Card>
-      <VStack gap={4}>
-        <HStack gap={3} align="center" justify="between">
-          <VStack gap={1}>
-            <Heading level={2}>{job.title}</Heading>
-            <Text type="supporting">
-              {running ? "Running for" : "Took"} {clock(elapsed)}
-              {job.request.videoEngine === "fastmetal" ? " · AI video scenes" : ""}
-              {job.request.reuseVisuals ? " · Fast re-assembly" : ""}
-            </Text>
-          </VStack>
-          <HStack gap={2} align="center">
+    <div {...stylex.props(s.bar)}>
+      <div {...stylex.props(s.row)}>
+        <HStack gap={3} align="center" justify="between" wrap="wrap">
+          <HStack gap={2} align="center" style={{ minWidth: 0, flex: "1 1 260px" }}>
             <Badge label={STATE[job.state].label} variant={STATE[job.state].variant} />
-            {running && <Button label="Stop" variant="secondary" size="sm" icon={<Square size={14} />} onClick={() => setConfirming(true)} />}
+            <Text size="sm" weight="medium" style={{ flexShrink: 0 }}>
+              {job.title}
+            </Text>
+            <span {...stylex.props(s.truncate)}>
+              <Text size="sm" type="supporting">
+                · {detailText}
+              </Text>
+            </span>
+          </HStack>
+
+          <HStack gap={2} align="center">
+            <Text size="sm" type="supporting">
+              {running ? `${pct}% · ` : ""}
+              {clock(elapsed)}
+            </Text>
+            {canWatch && <Button label="Watch" variant="primary" size="sm" icon={<Play size={13} />} onClick={() => go({ video: job.video })} />}
+            <Button label="Logs" variant="ghost" size="sm" icon={<Terminal size={13} />} onClick={() => setLogOpen(true)} />
+            {running && <Button label="Stop" variant="secondary" size="sm" icon={<Square size={13} />} onClick={() => setConfirming(true)} />}
           </HStack>
         </HStack>
-        <Stepper activeStep={active} label="Steps of the render">
-          {STAGES.map((label, i) => (
-            <Step key={label} step={i} label={label} status={job.state === "failed" && i === active ? "error" : undefined} />
-          ))}
-        </Stepper>
-        {inScenes && <ProgressBar label="Scenes" value={scene - 1} max={scenes} hasValueLabel formatValueLabel={() => `Scene ${scene} of ${scenes}`} />}
-        {job.state === "failed" && <Banner status="error" title="The short could not be made" description={job.error} />}
-        {job.state === "done" && (
-          <Banner status="success" title="Your short is ready" endContent={<Button label="Watch" variant="secondary" size="sm" icon={<Play size={14} />} onClick={() => go({ video: job.video })} />} />
-        )}
-        {queue.length > 0 && (
-          <VStack gap={2}>
-            <Text type="label">Up next in queue ({queue.length})</Text>
+      </div>
+
+      <div {...stylex.props(s.track)} role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="Render progress">
+        <div
+          {...stylex.props(s.fill, job.state === "done" && s.fillDone, job.state === "failed" && s.fillFailed)}
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+
+      {queue.length > 0 && (
+        <div {...stylex.props(s.queueRow)}>
+          <HStack gap={3} align="center" wrap="wrap">
+            <Text size="sm" weight="medium">
+              Up next ({queue.length}):
+            </Text>
             {queue.map((item, idx) => (
-              <HStack key={item.id} justify="between" align="center" gap={2}>
-                <Text size="sm">
+              <HStack key={item.id} gap={1} align="center">
+                <Text size="sm" type="supporting">
                   {idx + 1}. {item.title}
                 </Text>
-                <IconButton
-                  label="Remove from queue"
-                  icon={<X size={14} />}
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => removeQueued.mutate(item.id)}
-                />
+                <IconButton label="Remove from queue" icon={<X size={12} />} size="sm" variant="ghost" onClick={() => removeQueued.mutate(item.id)} />
               </HStack>
             ))}
-          </VStack>
-        )}
-        <Collapsible key={job.state === "failed" ? "failed" : "log"} trigger={<Text weight="medium">Log</Text>} defaultIsOpen={job.state === "failed"}>
-          <div {...stylex.props(s.log)}>
-            <pre {...stylex.props(s.lines)}>{job.log.join("\n") || "Starting…"}</pre>
-          </div>
-        </Collapsible>
-      </VStack>
+          </HStack>
+        </div>
+      )}
+
+      {logOpen && (
+        <Dialog isOpen={logOpen} onOpenChange={setLogOpen} aria-label="Render logs">
+          <Layout
+            header={
+              <HStack justify="between" align="center" gap={2} style={{ padding: "var(--spacing-4)" }}>
+                <VStack gap={0}>
+                  <Heading level={3}>Render logs · {job.title}</Heading>
+                  <Text size="sm" type="supporting">
+                    {STATE[job.state].label} · {pct}% · {clock(elapsed)}
+                  </Text>
+                </VStack>
+                <Button label="Copy" variant="secondary" size="sm" icon={<Copy size={13} />} onClick={copyLog} />
+              </HStack>
+            }
+            content={
+              <LayoutContent>
+                <div {...stylex.props(s.logBox)}>
+                  <pre {...stylex.props(s.lines)}>{job.log.join("\n") || "Waiting for output…"}</pre>
+                </div>
+              </LayoutContent>
+            }
+            footer={
+              <LayoutFooter hasDivider>
+                <HStack justify="end">
+                  <Button label="Close" variant="secondary" size="sm" onClick={() => setLogOpen(false)} />
+                </HStack>
+              </LayoutFooter>
+            }
+          />
+        </Dialog>
+      )}
+
       <AlertDialog
         isOpen={confirming}
         onOpenChange={setConfirming}
@@ -104,6 +215,6 @@ export function RenderProgress({ job, queue = [] }: { job: Job; queue?: QueuedJo
         isActionLoading={cancel.isPending}
         onAction={() => cancel.mutate(undefined, { onSettled: () => setConfirming(false) })}
       />
-    </Card>
+    </div>
   );
 }

@@ -31,6 +31,7 @@ from faceless_shorts.config import (
     DEFAULT_VIDEO_ENGINE,
     SCRIPT_ENGINES,
     DEFAULT_SCRIPT_ENGINE,
+    GEMINI_TEXT_MODELS,
     TTS_ENGINES,
     DEFAULT_TTS_ENGINE,
     GEMINI_VOICES,
@@ -48,6 +49,7 @@ from faceless_shorts.script_generator import (
     VIRAL_TEMPLATES,
     get_template,
     create_or_get_script,
+    revise_script,
     VideoScript,
     LLM_SYSTEM_PROMPT
 )
@@ -300,6 +302,7 @@ def run_generate(args):
             scene_count=getattr(args, "scenes", None),
             tone=getattr(args, "tone", "") or "",
             for_stickman=(args.video_engine == "stickman"),
+            script_model=getattr(args, "script_model", None),
         )
     else:
         console.print(f"[cyan]No topic/niche specified. Defaulting to 'dark_psychology' (language={lang})...[/cyan]")
@@ -358,6 +361,13 @@ def run_generate(args):
     # Initialize renderer with transitions, VFX, post-FX, quality, engine, audio and language
     output_path = args.output or f"output/{script.niche}_{lang}_short.mp4"
     work_dir = getattr(args, "project_dir", None) or ".temp_render"
+    raw_voice_map = getattr(args, "voice_map", "") or ""
+    parsed_voice_map = {}
+    if raw_voice_map:
+        try:
+            parsed_voice_map = json.loads(raw_voice_map)
+        except ValueError:
+            parsed_voice_map = {}
     renderer = VideoRenderer(
         voice=chosen_voice,
         language=lang,
@@ -386,8 +396,13 @@ def run_generate(args):
         voice_style=getattr(args, "voice_style", "") or "",
         watermark=getattr(args, "watermark", "") or "",
         hook_title=getattr(args, "hook_title", "") or "",
+        speech_mode=getattr(args, "speech_mode", "narrator") or "narrator",
+        other_voice=getattr(args, "other_voice", None) or None,
+        voice_map=parsed_voice_map,
     )
 
+    stage = getattr(args, "stage", "all") or "all"
+    stop_after = stage if stage in ("voice", "visuals") else None
     rendered_file = renderer.render(
         script=script,
         output_mp4_path=output_path,
@@ -397,7 +412,13 @@ def run_generate(args):
         custom_voiceover=getattr(args, "voiceover", None),
         reuse_visuals=bool(getattr(args, "reuse_visuals", False)),
         regenerate_scenes=set(getattr(args, "regenerate_scene", None) or []),
+        reuse_voiceover=bool(getattr(args, "reuse_voiceover", False)),
+        stop_after=stop_after,
     )
+
+    if stop_after:
+        console.print(f"[green]Stage '{stop_after}' finished cleanly in {work_dir}[/green]")
+        return
 
     # Generate companion viral metadata pack
     optimizer = MetadataOptimizer()
@@ -478,6 +499,8 @@ def run_script(args):
                 scene_count=args.scenes,
                 tone=args.tone or "",
                 for_stickman=args.stickman,
+                script_model=getattr(args, "script_model", None),
+                dialogue_mode=bool(getattr(args, "dialogue", False)),
             )
         else:
             script = create_or_get_script("dark_psychology", language=lang)
@@ -485,6 +508,32 @@ def run_script(args):
         print(json.dumps(script.to_dict(), ensure_ascii=False))
     else:
         print(json.dumps(script.to_dict(), indent=2, ensure_ascii=False))
+
+
+def run_revise(args):
+    """Revise an existing storyboard JSON using user feedback."""
+    import contextlib
+
+    with open(args.script_json, "r", encoding="utf-8") as f:
+        current = VideoScript.from_dict(json.load(f))
+    quiet = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
+    with quiet:
+        updated = revise_script(
+            current,
+            feedback=args.feedback,
+            language=(args.language or DEFAULT_LANGUAGE).lower(),
+            script_engine=args.script_engine,
+            script_model=getattr(args, "script_model", None),
+            for_stickman=args.stickman,
+            dialogue_mode=bool(getattr(args, "dialogue", False)),
+        )
+    if updated is None:
+        print("Could not revise the storyboard. Make sure your Gemini API key is configured.", file=sys.stderr)
+        sys.exit(1)
+    if args.json:
+        print(json.dumps(updated.to_dict(), ensure_ascii=False))
+    else:
+        print(json.dumps(updated.to_dict(), indent=2, ensure_ascii=False))
 
 
 def run_voice_preview(args):
@@ -519,18 +568,16 @@ def run_voice_preview(args):
 
 def print_options():
     """Print every choice the generate command accepts as JSON (read by the web UI)."""
-    from faceless_shorts.integrations import ComfyUIClient, FastMetalClient, GeminiClient, MfluxClient, StockBRoll, load_user_settings
+    from faceless_shorts.config import GEMINI_VOICE_TRAITS
+    from faceless_shorts.integrations import GeminiClient, StockBRoll
 
-    fastmetal_problem = FastMetalClient().problem()
-    # Engines that need something installed or running on this computer: what is in the way, if anything.
-    engine_fixes = {key: (MfluxClient(key).problem() or (None, None))[1] for key in MFLUX_MODELS}
-    engine_fixes["comfyui"] = None if ComfyUIClient.available() else "ComfyUI is not running. Start it on port 8188, or set FACELESS_COMFY_URL."
     gemini_key = GeminiClient.key_source()
     # Short, for a list on a page; the command line gets the full steps from GeminiClient.problem().
-    engine_fixes["gemini"] = None if gemini_key else "Needs a Gemini API key. Add one in Settings, or with: config --gemini-key -"
+    engine_fixes = {
+        "gemini": None if gemini_key else "Needs a Gemini API key. Add one in Settings, or with: config --gemini-key -",
+    }
     video_fixes = {
         "stock": None if StockBRoll.available() else "Needs a free PEXELS_API_KEY or PIXABAY_API_KEY environment variable.",
-        "fastmetal": f"{fastmetal_problem[0]} does not exist. {fastmetal_problem[1]}" if fastmetal_problem else None,
         "gemini": engine_fixes["gemini"],
     }
 
@@ -555,7 +602,14 @@ def print_options():
             for key, lang in LANGUAGES.items()
         ],
         "voices": [
-            {"value": key, "label": key.title(), "description": f"{voice['gender']}, {voice['vibe']}", "language": voice["language"]}
+            {
+                "value": key,
+                "label": key.title(),
+                "description": f"{voice['gender']}, {voice.get('age', 'adult')}, {voice['vibe']}",
+                "language": voice["language"],
+                "gender": voice.get("gender", "neutral"),
+                "age": voice.get("age", "adult"),
+            }
             for key, voice in VOICES.items()
         ],
         "subtitleStyles": [
@@ -606,6 +660,20 @@ def print_options():
         ],
         "music": ["none", "dark_tension", "curiosity_ambient", "cinematic_pulse", "sub_bass_808"],
         "scriptEngines": choices(SCRIPT_ENGINES, engine_fixes),
+        "scriptModels": [
+            {"value": "auto", "label": "Auto (engine default)", "engine": "auto", "description": "Uses your selected script engine's default model", "available": True},
+            *[
+                {
+                    "value": f"gemini:{mid}",
+                    "label": desc.split(" (")[0],
+                    "engine": "gemini",
+                    "model": mid,
+                    "description": engine_fixes["gemini"] or desc.partition(" (")[2].rstrip(")") or "Online Gemini model",
+                    "available": engine_fixes["gemini"] is None,
+                }
+                for mid, desc in GEMINI_TEXT_MODELS.items()
+            ],
+        ],
         "ttsEngines": choices(TTS_ENGINES, engine_fixes),
         "imageEngines": choices(IMAGE_ENGINES, engine_fixes, PHOTO_IMAGE_ENGINES),
         "videoEngines": choices(VIDEO_ENGINES, video_fixes, PHOTO_VIDEO_ENGINES),
@@ -622,16 +690,17 @@ def print_options():
             "configured": gemini_key is not None,
             "source": gemini_key[1] if gemini_key else None,
             "ending": gemini_key[0][-4:] if gemini_key else None,
-            "voices": [{"value": name, "label": name, "description": tone} for name, tone in GEMINI_VOICES.items()],
+            "voices": [
+                {
+                    "value": name,
+                    "label": name,
+                    "description": f"{GEMINI_VOICE_TRAITS.get(name, {}).get('gender', 'neutral')}, {GEMINI_VOICE_TRAITS.get(name, {}).get('age', 'adult')}, {tone}",
+                    "gender": GEMINI_VOICE_TRAITS.get(name, {}).get("gender", "neutral"),
+                    "age": GEMINI_VOICE_TRAITS.get(name, {}).get("age", "adult"),
+                }
+                for name, tone in GEMINI_VOICES.items()
+            ],
             "defaultVoice": DEFAULT_GEMINI_VOICE,
-        },
-        "fastmetal": {
-            "available": fastmetal_problem is None,
-            "home": FastMetalClient().home,
-            # What is not there and the command that puts it there, for the page to show as they are.
-            "missing": fastmetal_problem[0] if fastmetal_problem else None,
-            "fix": fastmetal_problem[1] if fastmetal_problem else None,
-            "configured": str(load_user_settings().get("fastmetal_home") or ""),
         },
         "defaults": {
             "language": DEFAULT_LANGUAGE,
@@ -654,17 +723,10 @@ def print_options():
 def run_config(args):
     """Show the settings kept for this computer, or change one."""
     from faceless_shorts.integrations import (
-        FastMetalClient, GeminiClient, load_user_settings, save_user_settings, user_settings_path,
+        GeminiClient, save_user_settings, user_settings_path,
     )
 
-    # Everything asked for is checked first: nothing is saved when one part of it is refused.
     changes = {}
-    if args.fastmetal_home is not None:
-        folder = args.fastmetal_home.strip()
-        if folder and not os.path.isdir(os.path.expanduser(folder)):
-            print(f"There is no folder at {folder}", file=sys.stderr)
-            sys.exit(2)
-        changes["fastmetal_home"] = folder
     if args.gemini_key is not None:
         # "-" reads the key from standard input, which keeps it out of the shell history and the process list.
         key = (sys.stdin.readline() if args.gemini_key == "-" else args.gemini_key).strip()
@@ -679,13 +741,7 @@ def run_config(args):
     if changes:
         save_user_settings(changes)
 
-    saved = load_user_settings().get("fastmetal_home")
     print(f"Settings file: {user_settings_path()}")
-    print(f"FastMetal folder: {saved or '(not set)'} -> looking in {FastMetalClient().home}")
-    if os.environ.get("FACELESS_FASTMETAL_HOME"):
-        print("  FACELESS_FASTMETAL_HOME is set in this shell and takes precedence over the saved folder.")
-    problem = FastMetalClient().problem()
-    print("FastMetal: ready" if problem is None else f"FastMetal: not ready. {problem[0]} does not exist. {problem[1]}")
     gemini = GeminiClient.key_source()
     if gemini is None:
         print(f"Gemini: no key. {GeminiClient.problem()[1]}")
@@ -861,9 +917,10 @@ def main():
     gen_parser.add_argument("--crf", type=int, default=None, help="Override x264 CRF quality (lower = better, 15-28)")
     gen_parser.add_argument("--encoder-preset", type=str, default=None, choices=["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"], help="Override x264 encoder speed/quality preset")
     gen_parser.add_argument("--script-engine", type=str, default=DEFAULT_SCRIPT_ENGINE, choices=list(SCRIPT_ENGINES.keys()), help="Who writes the script for a --topic: 'gemini' asks Google's Gemini (online, needs a key: see 'config --gemini-key'); 'auto' is the built-in writer")
+    gen_parser.add_argument("--script-model", type=str, default="", help="Optional specific text model for script generation (e.g. 'gemini-3.5-pro' or an Ollama model name)")
     gen_parser.add_argument("--tts-engine", type=str, default=DEFAULT_TTS_ENGINE, choices=list(TTS_ENGINES.keys()), help="Who speaks the voice-over: 'edge' is Microsoft Edge-TTS (free, no key); 'gemini' is Google's speech model (online, needs a key). With gemini, --voice takes a Gemini voice such as Charon, Kore or Puck")
-    gen_parser.add_argument("--engine", type=str, default=DEFAULT_IMAGE_ENGINE, choices=list(IMAGE_ENGINES.keys()), help="Image generation engine: pollinations, comfyui, a local model (flux2-klein, z-image-turbo), gemini (online, paid per image) or procedural")
-    gen_parser.add_argument("--video-engine", type=str, default=DEFAULT_VIDEO_ENGINE, choices=list(VIDEO_ENGINES.keys()), help="Scene video engine: a real-motion clip per scene instead of Ken Burns motion on a still image. 'stickman' draws animated stick figures by code (instant, free, offline); 'fastmetal' is a local model (Apple Silicon, minutes per scene); 'gemini' is Google's online model (paid per second of video)")
+    gen_parser.add_argument("--engine", type=str, default=DEFAULT_IMAGE_ENGINE, choices=list(IMAGE_ENGINES.keys()), help="Image generation engine: gemini (online, paid per image) or procedural")
+    gen_parser.add_argument("--video-engine", type=str, default=DEFAULT_VIDEO_ENGINE, choices=list(VIDEO_ENGINES.keys()), help="Scene video engine: a real-motion clip per scene instead of Ken Burns motion on a still image. 'stickman' draws animated stick figures by code (instant, free, offline); 'stock' fetches Pexels/Pixabay B-roll; 'gemini' is Google's online model (paid per second of video)")
     gen_parser.add_argument("--featuring", type=str, default="", help=f"Your models to put in every scene, by name or id, comma-separated (at most {my_models.MAX_FEATURED}; see 'models list'). Gemini and flux2-klein images use their photos, stickman draws their faces, other engines get their descriptions")
     gen_parser.add_argument("-o", "--output", type=str, help="Output MP4 file path")
     gen_parser.add_argument("--script-json", type=str, help="Path to custom JSON script file")
@@ -876,12 +933,17 @@ def main():
     gen_parser.add_argument("--no-whoosh", dest="whoosh", action="store_false", help="Disable transition whoosh SFX")
     gen_parser.add_argument("--voiceover", type=str, default=None, help="Path to your own recorded voiceover audio file (.mp3/.wav/.m4a)")
     gen_parser.add_argument("--voice-style", type=str, default="", help="Delivery tone direction for Gemini TTS (e.g. 'calm storyteller', 'whispering')")
+    gen_parser.add_argument("--speech-mode", type=str, default="narrator", choices=["narrator", "dialogue"], help="'narrator' uses one narrator voice; 'dialogue' lets characters speak each scene in their own voices with talking animations")
+    gen_parser.add_argument("--other-voice", type=str, default="", help="Voice for the second character when --speech-mode dialogue is selected")
+    gen_parser.add_argument("--voice-map", type=str, default="", help="JSON map of character speaker name -> voice id for multi-character scenes")
     gen_parser.add_argument("--no-subtitles", action="store_true", help="Render without burned-in subtitles")
     gen_parser.add_argument("--subtitle-position", type=str, default="auto", choices=list(SUBTITLE_POSITIONS.keys()), help="Vertical subtitle placement (auto, bottom, lower, middle, top)")
     gen_parser.add_argument("--words-per-screen", type=int, default=None, help="Override words shown per subtitle chunk (1-6)")
     gen_parser.add_argument("--watermark", type=str, default="", help="Optional subtle channel handle/watermark drawn near top")
     gen_parser.add_argument("--hook-title", type=str, default="", help="Optional bold opening title banner shown for the first 2.8 seconds")
     gen_parser.add_argument("--project-dir", type=str, default=None, help="Persistent project folder for intermediate assets (enables fast re-assembly & per-scene regen)")
+    gen_parser.add_argument("--stage", type=str, default="all", choices=["voice", "visuals", "all"], help="Run only up to a specific stage ('voice', 'visuals', or 'all') for step-by-step review")
+    gen_parser.add_argument("--reuse-voiceover", action="store_true", help="Reuse existing voiceover + word timings from --project-dir")
     gen_parser.add_argument("--reuse-visuals", action="store_true", help="Reuse existing scene clips/images from --project-dir (fast re-assembly)")
     gen_parser.add_argument("--regenerate-scene", type=int, action="append", default=[], help="1-based scene number to force-regenerate when --reuse-visuals is set (repeatable)")
     gen_parser.add_argument("--no-progress-bar", action="store_true", help="Disable the glowing bottom retention progress bar")
@@ -894,10 +956,23 @@ def main():
     script_parser.add_argument("-n", "--niche", type=str, help="Ready-made niche preset")
     script_parser.add_argument("-l", "--language", type=str, default="en")
     script_parser.add_argument("--script-engine", type=str, default=DEFAULT_SCRIPT_ENGINE, choices=list(SCRIPT_ENGINES.keys()))
+    script_parser.add_argument("--script-model", type=str, default="", help="Optional specific text model (Gemini or local Ollama model name)")
     script_parser.add_argument("--scenes", type=int, default=None)
     script_parser.add_argument("--tone", type=str, default="")
     script_parser.add_argument("--stickman", action="store_true", help="Ask the LLM to include stickman storyboard actions per scene")
+    script_parser.add_argument("--dialogue", action="store_true", help="Write direct character dialogue (characters speak, no narrator)")
     script_parser.add_argument("--json", action="store_true", help="Print compact JSON on stdout (used by the web UI)")
+
+    # revise storyboard with user feedback
+    rev_parser = subparsers.add_parser("revise", help="Revise an existing storyboard JSON using user feedback")
+    rev_parser.add_argument("--script-json", required=True, help="Path to current storyboard JSON")
+    rev_parser.add_argument("--feedback", required=True, help="User feedback instructions")
+    rev_parser.add_argument("-l", "--language", type=str, default="en")
+    rev_parser.add_argument("--script-engine", type=str, default=DEFAULT_SCRIPT_ENGINE, choices=list(SCRIPT_ENGINES.keys()))
+    rev_parser.add_argument("--script-model", type=str, default="")
+    rev_parser.add_argument("--stickman", action="store_true")
+    rev_parser.add_argument("--dialogue", action="store_true", help="Keep script as direct character dialogue (no narrator)")
+    rev_parser.add_argument("--json", action="store_true")
 
     # voice preview command
     vp_parser = subparsers.add_parser("voice-preview", help="Generate a short voice preview audio file")
@@ -923,9 +998,8 @@ def main():
     subparsers.add_parser("prompt", help="Print LLM system prompt for Claude/Gemini/OpenCode")
     subparsers.add_parser("doctor", help="Diagnose free tool integrations (ffmpeg, whisper, comfyui, yt-dlp, ollama, ...)")
     subparsers.add_parser("options", help="Print every generate choice as JSON (used by the web UI)")
-    cfg_parser = subparsers.add_parser("config", help="Show or change the settings kept for this computer (where FastMetal is installed, the Gemini API key)")
+    cfg_parser = subparsers.add_parser("config", help="Show or change the settings kept for this computer (the Gemini API key)")
     cfg_parser.add_argument("--gemini-key", type=str, default=None, help="Gemini API key from aistudio.google.com/apikey. Pass - to type or pipe it in instead of putting it on the command line; an empty string forgets it")
-    cfg_parser.add_argument("--fastmetal-home", type=str, default=None, help="Folder that holds FastVideo/ and FastMetal-1.3B-QAD/ (pass an empty string to forget it)")
 
     # your models: a person or object from a photo, kept on this computer
     models_parser = subparsers.add_parser("models", help="Your models: a person or object made from a photo, to feature in shorts (list, add, edit, remove)")
@@ -959,6 +1033,8 @@ def main():
         run_generate(args)
     elif args.command == "script":
         run_script(args)
+    elif args.command == "revise":
+        run_revise(args)
     elif args.command == "voice-preview":
         run_voice_preview(args)
     elif args.command == "voices":

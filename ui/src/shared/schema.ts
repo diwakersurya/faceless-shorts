@@ -9,6 +9,9 @@ export const uploadName = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/)
 /** Safe project folder name stored under output/.projects/. */
 export const projectName = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/);
 
+/** Saved storyboard UUID id in SQLite. */
+export const storyboardId = z.string().uuid();
+
 /** One of your models, as the Python tool names its folder. */
 export const modelId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/);
 
@@ -21,38 +24,53 @@ export const stickSchema = z
     other: z.string().max(40).optional(),
     character: z.string().max(24).optional(),
     other_character: z.string().max(24).optional(),
-    bubble: z.string().max(24).optional(),
-    other_bubble: z.string().max(24).optional(),
-    headline: z.string().max(80).optional(),
+    bubble: z.string().max(60).optional(),
+    other_bubble: z.string().max(60).optional(),
+    headline: z.string().max(160).optional(),
   })
   .nullable()
   .optional();
 
 export const sceneSchema = z.object({
   index: z.number().int().min(1).max(30),
-  text: z.string().trim().min(1, "Scene text cannot be empty").max(600),
-  visual_prompt: z.string().trim().max(600).default(""),
+  text: z.string().trim().min(1, "Scene text cannot be empty").max(1500),
+  visual_prompt: z.string().trim().max(1500).default(""),
   motion: z.string().max(60).default("punch_zoom_in"),
   duration_estimate: z.number().positive().max(60).optional(),
   stick: stickSchema,
   featuring: z.array(modelId).max(10).nullable().optional(),
   seed: z.number().int().min(0).max(2147483647).nullable().optional(),
   video_engine: key.nullable().optional(),
-  media_path: z.string().max(260).nullable().optional(),
-  headline: z.string().max(120).nullable().optional(),
+  media_path: z.string().max(500).nullable().optional(),
+  headline: z.string().max(200).nullable().optional(),
+  speaker: z.string().trim().max(60).nullable().optional(),
+  voice: key.nullable().optional(),
 });
 export type SceneDraft = z.infer<typeof sceneSchema>;
 
 export const draftScriptSchema = z.object({
-  title: z.string().trim().min(1).max(200),
-  niche: z.string().trim().max(100).default("custom"),
-  target_duration: z.number().int().min(5).max(180).default(45),
-  hook: z.string().trim().max(400).default(""),
+  title: z.string().trim().min(1).max(300),
+  niche: z.string().trim().max(300).default("custom"),
+  target_duration: z.number().int().min(5).max(300).default(45),
+  hook: z.string().trim().max(800).default(""),
+  visual_style: z.string().trim().max(1000).optional(),
+  cast: z.record(z.string().max(60), z.string().max(200)).optional(),
   scenes: z.array(sceneSchema).min(1, "Add at least one scene").max(20),
-  cta: z.string().trim().max(300).default(""),
-  tags: z.array(z.string().max(60)).max(30).default([]),
+  cta: z.string().trim().max(500).default(""),
+  tags: z.array(z.string().max(100)).max(30).default([]),
 });
 export type DraftScript = z.infer<typeof draftScriptSchema>;
+
+export const reviseScriptSchema = z.object({
+  script: draftScriptSchema,
+  feedback: z.string().trim().min(2, "Enter feedback for how to improve the storyboard").max(1500),
+  language: key.default("en"),
+  scriptEngine: key.default("auto"),
+  scriptModel: z.string().trim().max(120).default(""),
+  stickman: z.boolean().default(false),
+  dialogue: z.boolean().default(false),
+});
+export type ReviseScriptRequest = z.infer<typeof reviseScriptSchema>;
 
 export const scriptRequestSchema = z.object({
   source: z.enum(["topic", "preset"]),
@@ -60,11 +78,41 @@ export const scriptRequestSchema = z.object({
   preset: z.string().default(""),
   language: key.default("en"),
   scriptEngine: key.default("auto"),
+  scriptModel: z.string().trim().max(120).default(""),
   sceneCount: z.number().int().min(2).max(12).nullable().optional(),
   tone: z.string().trim().max(200).default(""),
   stickman: z.boolean().default(false),
+  dialogue: z.boolean().default(false),
 });
 export type ScriptRequest = z.infer<typeof scriptRequestSchema>;
+
+export const createStoryboardSchema = z.object({
+  name: z.string().trim().min(1).max(160).optional(),
+  parentId: storyboardId.nullable().optional(),
+  sourceProject: projectName.nullable().optional(),
+  variantLabel: z.string().trim().max(60).optional(),
+  storyBrief: z.string().trim().max(1500).optional(),
+  language: key.optional(),
+  scriptEngine: key.optional(),
+  scriptModel: z.string().trim().max(120).optional(),
+  script: draftScriptSchema,
+});
+export type CreateStoryboardPayload = z.infer<typeof createStoryboardSchema>;
+
+export const updateStoryboardSchema = z.object({
+  name: z.string().trim().min(1).max(160).optional(),
+  variantLabel: z.string().trim().max(60).optional(),
+  storyBrief: z.string().trim().max(1500).optional(),
+  language: key.optional(),
+  scriptEngine: key.optional(),
+  scriptModel: z.string().trim().max(120).optional(),
+  script: draftScriptSchema.optional(),
+});
+export type UpdateStoryboardPayload = z.infer<typeof updateStoryboardSchema>;
+
+export const duplicateStoryboardSchema = z.object({
+  variantLabel: z.string().trim().max(60).optional(),
+});
 
 /** One render, as the form sends it and the server checks it. */
 export const renderRequest = z
@@ -77,6 +125,9 @@ export const renderRequest = z
     tone: z.string().trim().max(200).optional(),
     language: key,
     voice: key,
+    speechMode: z.enum(["narrator", "dialogue"]).optional(),
+    otherVoice: key.nullable().optional(),
+    voiceMap: z.record(z.string().max(60), key).optional(),
     subtitleStyle: key,
     artStyle: key,
     transition: key,
@@ -96,9 +147,12 @@ export const renderRequest = z
     customMusicFile: uploadName.nullable().optional(),
     customVoiceoverFile: uploadName.nullable().optional(),
     projectName: projectName.nullable().optional(),
+    stage: z.enum(["voice", "visuals", "all"]).optional(),
+    reuseVoiceover: z.boolean().optional(),
     reuseVisuals: z.boolean().optional(),
     regenerateScenes: z.array(z.number().int().min(1).max(20)).max(20).optional(),
     scriptEngine: key,
+    scriptModel: z.string().trim().max(120).optional(),
     ttsEngine: key,
     imageEngine: key,
     videoEngine: key,
@@ -128,11 +182,6 @@ export type ModelFields = z.infer<ReturnType<typeof modelFields>>;
 export const anyModelFields = modelFields({ maxName: 100, maxDescription: 1000 });
 
 export const settings = z.object({
-  fastmetalHome: z
-    .string()
-    .trim()
-    .max(500)
-    .refine((v) => v === "" || v.startsWith("/") || v.startsWith("~"), "Give the full path, starting with / or ~"),
   /** Left out: the saved key stays as it is. Empty: the saved key is forgotten. */
   geminiKey: z
     .string()

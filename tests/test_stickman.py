@@ -90,5 +90,16 @@ class TestStickman(unittest.TestCase):
                 os.environ["PATH"] = old
 
 
+    def test_mouth_openness_tracks_spoken_words_and_closes_on_silence(self):
+        words = [(0.2, 0.6, "hello"), (1.0, 1.5, "everyone")]
+        # Silent before first word, during pause between words, and after last word
+        self.assertEqual(stickman._mouth_openness(0.05, words), 0.0)
+        self.assertEqual(stickman._mouth_openness(0.8, words), 0.0)
+        self.assertEqual(stickman._mouth_openness(1.8, words), 0.0)
+        # Open while speaking words
+        self.assertGreater(stickman._mouth_openness(0.35, words), 0.2)
+        self.assertGreater(stickman._mouth_openness(1.25, words), 0.2)
+
+
 if __name__ == "__main__":
     unittest.main()

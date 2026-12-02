@@ -2,7 +2,7 @@
 // The web app's server: serves the page, manages a FIFO render queue, draft scripts, uploads, and voice previews.
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { copyFile, mkdir, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { allowed } from "./access";
@@ -10,16 +10,23 @@ import { type Progress, START, buildArgs, failureReason, outputName, parseLine }
 import {
   type DraftScript,
   type RenderRequest,
+  type ReviseScriptRequest,
   type ScriptRequest,
   anyModelFields,
+  createStoryboardSchema,
+  duplicateStoryboardSchema,
   modelId,
   projectName as projectNameSchema,
   renderRequest,
+  reviseScriptSchema,
   scriptRequestSchema,
   settings as settingsSchema,
+  storyboardId,
+  updateStoryboardSchema,
   uploadName,
   videoName,
 } from "./shared/schema";
+import { StoryboardStore } from "./storyboards";
 import app from "./web/index.html";
 
 const UI = resolve(import.meta.dir, "..");
@@ -29,6 +36,7 @@ const UPLOADS = join(OUTPUT, ".uploads");
 const PROJECTS = join(OUTPUT, ".projects");
 const PREVIEWS = join(OUTPUT, ".previews");
 const CONFIG = join(UI, "config.json");
+const storyboards = new StoryboardStore(join(OUTPUT, ".faceless.sqlite"));
 
 const defaults = {
   port: 4780,
@@ -71,7 +79,7 @@ if (process.argv.includes("--tailnet")) {
 const pythonEnv = () => ({ ...process.env, PYTHONUNBUFFERED: "1" });
 
 // ---------------------------------------------------------------- choices
-let choices: { at: number; value: Record<string, unknown> & { fastmetal: { configured: string } } } | null = null;
+let choices: { at: number; value: Record<string, unknown> } | null = null;
 async function options() {
   if (choices && Date.now() - choices.at < 30_000) return choices.value;
   const started = `${cfg.python} -m faceless_shorts options`;
@@ -111,6 +119,39 @@ type QueuedJob = {
 let job: Job | null = null;
 let running: Bun.Subprocess | null = null;
 const queue: QueuedJob[] = [];
+
+// ------------------------------------------------------------------ websocket
+const sockets = new Set<Bun.ServerWebSocket<unknown>>();
+let broadcastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function broadcast(payload: Record<string, unknown>) {
+  if (sockets.size === 0) return;
+  const text = JSON.stringify(payload);
+  for (const ws of sockets) {
+    try {
+      ws.send(text);
+    } catch {
+      sockets.delete(ws);
+    }
+  }
+}
+
+function broadcastJobNow() {
+  if (broadcastTimer) {
+    clearTimeout(broadcastTimer);
+    broadcastTimer = null;
+  }
+  broadcast({ type: "job", job, queue });
+}
+
+/** Coalesces rapid log lines into at most ~6 pushes/sec while keeping stage/scene changes immediate. */
+function scheduleJobBroadcast() {
+  if (broadcastTimer || sockets.size === 0) return;
+  broadcastTimer = setTimeout(() => {
+    broadcastTimer = null;
+    broadcast({ type: "job", job, queue });
+  }, 150);
+}
 
 const jobTitle = (req: RenderRequest) =>
   req.source === "preset" ? req.preset.replace(/_/g, " ") : req.source === "custom" ? (req.script?.title || "Custom short") : req.topic;
@@ -180,22 +221,42 @@ async function launch(request: RenderRequest) {
   const proc = Bun.spawn([cfg.python, ...args], { cwd: REPO, env: pythonEnv(), stdout: "pipe", stderr: "pipe" });
   job = mine;
   running = proc;
+  broadcastJobNow();
   const onLine = (raw: string) => {
     const line = raw.replace(/\x1b\[[0-9;]*m/g, "").trimEnd();
     if (!line.trim()) return;
     mine.log.push(line);
     if (mine.log.length > 400) mine.log.shift();
-    mine.progress = parseLine(line, mine.progress);
+    const prev = mine.progress;
+    mine.progress = parseLine(line, prev, request.stage ?? "all");
+    if (
+      mine.progress.stage !== prev.stage ||
+      mine.progress.scene !== prev.scene ||
+      mine.progress.percent !== prev.percent ||
+      mine.progress.detail !== prev.detail
+    ) {
+      broadcastJobNow();
+    } else {
+      scheduleJobBroadcast();
+    }
   };
   void Promise.all([pump(proc.stdout, onLine), pump(proc.stderr, onLine), proc.exited]).then(async ([, , code]) => {
     if (running === proc) running = null;
     mine.finishedAt = Date.now();
+    const partialStage = request.stage === "voice" || request.stage === "visuals";
     if (mine.state !== "cancelled") {
-      if (code === 0 && existsSync(join(OUTPUT, video))) mine.state = "done";
-      else {
+      if (code === 0 && (partialStage || existsSync(join(OUTPUT, video)))) {
+        mine.state = "done";
+        mine.progress = { ...mine.progress, percent: 100, detail: "Ready" };
+      } else {
         mine.state = "failed";
         mine.error = failureReason(mine.log);
       }
+    }
+    broadcastJobNow();
+    if (mine.state === "done") {
+      broadcast({ type: "project_assets", projectName: projKey });
+      if (!partialStage) broadcast({ type: "videos" });
     }
     // Start next queued render automatically.
     const next = queue.shift();
@@ -208,6 +269,7 @@ async function startOrQueue(request: RenderRequest) {
   if (job?.state === "running") {
     const item: QueuedJob = { id: crypto.randomUUID(), title: jobTitle(request), request, queuedAt: Date.now() };
     queue.push(item);
+    broadcastJobNow();
     return { job, queue, queued: true };
   }
   const active = await launch(request);
@@ -230,6 +292,7 @@ async function stopTree(pid: number) {
 async function cancel() {
   if (job?.state !== "running" || !running) throw fail(409, "Nothing is being made right now.");
   job.state = "cancelled";
+  broadcastJobNow();
   await stopTree(running.pid);
   return job;
 }
@@ -249,15 +312,43 @@ async function draftScript(req: ScriptRequest) {
     req.source === "preset" ? `--niche=${req.preset}` : `--topic=${req.topic}`,
     `--language=${req.language}`,
     `--script-engine=${req.scriptEngine}`,
+    ...(req.scriptModel ? [`--script-model=${req.scriptModel}`] : []),
     ...(req.sceneCount ? [`--scenes=${req.sceneCount}`] : []),
     ...(req.tone ? [`--tone=${req.tone}`] : []),
     ...(req.stickman ? ["--stickman"] : []),
+    ...(req.dialogue ? ["--dialogue"] : []),
     "--json",
   ];
   const proc = Bun.spawn([cfg.python, ...args], { cwd: REPO, env: pythonEnv(), stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   if (code !== 0) throw fail(400, lastLine(stderr) || "Could not draft the script.");
   return JSON.parse(stdout) as DraftScript;
+}
+
+async function reviseScript(req: ReviseScriptRequest) {
+  const tmpPath = join(tmpdir(), `faceless-revise-${crypto.randomUUID()}.json`);
+  await Bun.write(tmpPath, JSON.stringify(req.script, null, 2));
+  try {
+    const args = [
+      "-m",
+      "faceless_shorts",
+      "revise",
+      `--script-json=${tmpPath}`,
+      `--feedback=${req.feedback}`,
+      `--language=${req.language}`,
+      `--script-engine=${req.scriptEngine}`,
+      ...(req.scriptModel ? [`--script-model=${req.scriptModel}`] : []),
+      ...(req.stickman ? ["--stickman"] : []),
+      ...(req.dialogue ? ["--dialogue"] : []),
+      "--json",
+    ];
+    const proc = Bun.spawn([cfg.python, ...args], { cwd: REPO, env: pythonEnv(), stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    if (code !== 0) throw fail(400, lastLine(stderr) || "Could not revise the storyboard.");
+    return JSON.parse(stdout) as DraftScript;
+  } finally {
+    await rm(tmpPath, { force: true });
+  }
 }
 
 async function voicePreview(url: URL) {
@@ -358,6 +449,92 @@ async function videoProject(name: string | undefined) {
   return { ...data, projectName: projName };
 }
 
+const PROJECT_ASSET_FILE = /^(master_voice\.(mp3|wav|m4a|ogg)|master_dialogue\.wav|image_scene_\d{2}\.jpg|styled_scene_\d{2}\.jpg|clip_scene_\d{2}\.mp4)$/;
+const CLONABLE_PROJECT_FILE =
+  /^(master_voice\.(mp3|wav|m4a|ogg)|master_dialogue\.wav|voice_meta\.json|visual_manifest\.json|image_scene_\d{2}\.jpg|styled_scene_\d{2}\.jpg|clip_scene_\d{2}\.mp4)$/;
+
+/** Clone reusable visual & audio assets from a parent/source project into a new variant's project folder. */
+async function cloneProjectAssets(sourceProject: string | null | undefined, targetProject: string) {
+  if (!sourceProject || sourceProject === targetProject) return;
+  const srcCheck = projectNameSchema.safeParse(sourceProject);
+  const dstCheck = projectNameSchema.safeParse(targetProject);
+  if (!srcCheck.success || !dstCheck.success) return;
+  const srcDir = join(PROJECTS, srcCheck.data);
+  if (!existsSync(srcDir)) return;
+  const dstDir = join(PROJECTS, dstCheck.data);
+  await mkdir(dstDir, { recursive: true });
+  const files = await readdir(srcDir);
+  await Promise.all(
+    files
+      .filter((f) => CLONABLE_PROJECT_FILE.test(f))
+      .map((f) => copyFile(join(srcDir, f), join(dstDir, f)).catch(() => {})),
+  );
+}
+
+async function projectAssets(name: string | undefined) {
+  const parsed = projectNameSchema.safeParse(name);
+  if (!parsed.success) throw fail(400, "Invalid project name.");
+  const dir = join(PROJECTS, parsed.data);
+  if (!existsSync(dir)) return { projectName: parsed.data, voice: null, scenes: [] };
+
+  let voice: { durationSec: number; sceneDurations: number[]; url: string; updatedAt: number } | null = null;
+  const voiceMetaPath = join(dir, "voice_meta.json");
+  if (existsSync(voiceMetaPath)) {
+    try {
+      const meta = await Bun.file(voiceMetaPath).json();
+      const audioName = String(meta.audio_path || "");
+      const audioPath = join(dir, audioName);
+      if (PROJECT_ASSET_FILE.test(audioName) && existsSync(audioPath)) {
+        const st = await stat(audioPath);
+        const sceneDurations = Array.isArray(meta.scene_timings)
+          ? (meta.scene_timings as number[][]).map((t) => Number(t?.[2] ?? 0))
+          : [];
+        voice = {
+          durationSec: Number(meta.duration_sec || 0),
+          sceneDurations,
+          url: `/api/projects/${encodeURIComponent(parsed.data)}/file/${encodeURIComponent(audioName)}?v=${Math.round(st.mtimeMs)}`,
+          updatedAt: Math.round(st.mtimeMs),
+        };
+      }
+    } catch {}
+  }
+
+  const files = await readdir(dir);
+  const indices = new Set<number>();
+  for (const f of files) {
+    const m = f.match(/^(?:image|styled|clip)_scene_(\d{2})\.(?:jpg|mp4)$/);
+    if (m) indices.add(Number(m[1]));
+  }
+  const scenes = await Promise.all(
+    [...indices]
+      .sort((a, b) => a - b)
+      .map(async (index) => {
+        const pad = String(index).padStart(2, "0");
+        const styledName = `styled_scene_${pad}.jpg`;
+        const rawName = `image_scene_${pad}.jpg`;
+        const clipName = `clip_scene_${pad}.mp4`;
+        const imgName = existsSync(join(dir, styledName)) ? styledName : existsSync(join(dir, rawName)) ? rawName : null;
+        const hasClip = existsSync(join(dir, clipName));
+        const imgStat = imgName ? await stat(join(dir, imgName)) : null;
+        const clipStat = hasClip ? await stat(join(dir, clipName)) : null;
+        return {
+          index,
+          imageUrl: imgName && imgStat ? `/api/projects/${encodeURIComponent(parsed.data)}/file/${imgName}?v=${Math.round(imgStat.mtimeMs)}` : null,
+          clipUrl: hasClip && clipStat ? `/api/projects/${encodeURIComponent(parsed.data)}/file/${clipName}?v=${Math.round(clipStat.mtimeMs)}` : null,
+        };
+      }),
+  );
+  return { projectName: parsed.data, voice, scenes };
+}
+
+function projectAssetPath(name: string | undefined, file: string | undefined) {
+  const p = projectNameSchema.safeParse(name);
+  if (!p.success || !file || !PROJECT_ASSET_FILE.test(file)) throw fail(400, "Invalid project asset.");
+  const full = join(PROJECTS, p.data, file);
+  if (!existsSync(full)) throw fail(404, "Asset not generated yet.");
+  return full;
+}
+
 async function poster(name: string | undefined) {
   const video = videoPath(name);
   const image = join(OUTPUT, ".posters", name!.replace(/\.mp4$/, ".jpg"));
@@ -435,9 +612,13 @@ const api = (handler: (req: Req) => Response | Promise<Response>) => async (req:
     return json({ error: e instanceof Error ? e.message : String(e) }, (e as { status?: number }).status ?? 500);
   }
 };
-const body = async <T>(req: Req, schema: { safeParse: (v: unknown) => { success: true; data: T } | { success: false; error: { issues: { message: string }[] } } }) => {
+const body = async <T>(req: Req, schema: { safeParse: (v: unknown) => { success: true; data: T } | { success: false; error: { issues: { path?: PropertyKey[]; message: string }[] } } }) => {
   const parsed = schema.safeParse(await req.json().catch(() => null));
-  if (!parsed.success) throw fail(400, parsed.error.issues[0]?.message ?? "bad request");
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const where = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+    throw fail(400, `${where}${issue?.message ?? "bad request"}`);
+  }
   return parsed.data;
 };
 
@@ -456,14 +637,14 @@ const server = Bun.serve({
     "/api/options": {
       GET: api(async () => {
         const all = await options();
-        return json({ ...all, settings: { fastmetalHome: all.fastmetal.configured } });
+        return json({ ...all, settings: {} });
       }),
     },
     "/api/settings": {
       PUT: api(async (req) => {
-        const { fastmetalHome, geminiKey } = await body(req, settingsSchema);
+        const { geminiKey } = await body(req, settingsSchema);
         const keyArgs = geminiKey === undefined ? [] : ["--gemini-key=-"];
-        const proc = Bun.spawn([cfg.python, "-m", "faceless_shorts", "config", `--fastmetal-home=${fastmetalHome}`, ...keyArgs], {
+        const proc = Bun.spawn([cfg.python, "-m", "faceless_shorts", "config", ...keyArgs], {
           cwd: REPO,
           env: pythonEnv(),
           stdin: geminiKey === undefined ? "ignore" : new Blob([geminiKey + "\n"]),
@@ -473,11 +654,62 @@ const server = Bun.serve({
         const [stderr, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
         if (code !== 0) throw fail(400, lastLine(stderr) || "The settings could not be saved.");
         choices = null;
-        return json({ fastmetalHome });
+        broadcast({ type: "options" });
+        return json({});
       }),
     },
     "/api/script": {
       POST: api(async (req) => json({ script: await draftScript(await body(req, scriptRequestSchema)) })),
+    },
+    "/api/script/revise": {
+      POST: api(async (req) => json({ script: await reviseScript(await body(req, reviseScriptSchema)) })),
+    },
+    "/api/storyboards": {
+      GET: api(() => json({ storyboards: storyboards.list() })),
+      POST: api(async (req) => {
+        const parsed = await body(req, createStoryboardSchema);
+        const created = storyboards.create(parsed);
+        const srcProj = parsed.sourceProject || (parsed.parentId ? `sb-${parsed.parentId.slice(0, 12)}` : null);
+        if (srcProj) await cloneProjectAssets(srcProj, `sb-${created.id.slice(0, 12)}`);
+        broadcast({ type: "storyboards" });
+        return json({ storyboard: created, storyboards: storyboards.list() }, 201);
+      }),
+    },
+    "/api/storyboards/:id": {
+      GET: api((req) => {
+        const id = storyboardId.safeParse(req.params.id);
+        if (!id.success) throw fail(400, "Invalid storyboard id.");
+        const item = storyboards.get(id.data);
+        if (!item) throw fail(404, "That storyboard no longer exists.");
+        return json({ storyboard: item });
+      }),
+      PATCH: api(async (req) => {
+        const id = storyboardId.safeParse(req.params.id);
+        if (!id.success) throw fail(400, "Invalid storyboard id.");
+        const updated = storyboards.update(id.data, await body(req, updateStoryboardSchema));
+        if (!updated) throw fail(404, "That storyboard no longer exists.");
+        broadcast({ type: "storyboards" });
+        return json({ storyboard: updated, storyboards: storyboards.list() });
+      }),
+      DELETE: api((req) => {
+        const id = storyboardId.safeParse(req.params.id);
+        if (!id.success) throw fail(400, "Invalid storyboard id.");
+        if (!storyboards.remove(id.data)) throw fail(404, "That storyboard no longer exists.");
+        broadcast({ type: "storyboards" });
+        return json({ deleted: id.data, storyboards: storyboards.list() });
+      }),
+    },
+    "/api/storyboards/:id/duplicate": {
+      POST: api(async (req) => {
+        const id = storyboardId.safeParse(req.params.id);
+        if (!id.success) throw fail(400, "Invalid storyboard id.");
+        const payload = duplicateStoryboardSchema.safeParse(await req.json().catch(() => ({})));
+        const copy = storyboards.duplicate(id.data, payload.success ? payload.data.variantLabel : undefined);
+        if (!copy) throw fail(404, "That storyboard no longer exists.");
+        await cloneProjectAssets(`sb-${id.data.slice(0, 12)}`, `sb-${copy.id.slice(0, 12)}`);
+        broadcast({ type: "storyboards" });
+        return json({ storyboard: copy, storyboards: storyboards.list() }, 201);
+      }),
     },
     "/api/voice-preview": {
       GET: api((req) => voicePreview(new URL(req.url))),
@@ -495,17 +727,30 @@ const server = Bun.serve({
         const idx = queue.findIndex((q) => q.id === req.params.id);
         if (idx === -1) throw fail(404, "That queued item is no longer in the queue.");
         queue.splice(idx, 1);
+        broadcastJobNow();
         return json({ job, queue });
       }),
     },
     "/api/videos": { GET: api(async () => json({ videos: await videos() })) },
     "/api/models": {
       GET: api(async () => json(await myModels())),
-      POST: api(async (req) => json(await addModel(req))),
+      POST: api(async (req) => {
+        const answer = await addModel(req);
+        broadcast({ type: "models", data: answer });
+        return json(answer);
+      }),
     },
     "/api/models/:id": {
-      PATCH: api(async (req) => json(await myModels(["edit", modelParam(req), ...fieldArgs(await body(req, anyModelFields))]))),
-      DELETE: api(async (req) => json(await myModels(["remove", modelParam(req)]))),
+      PATCH: api(async (req) => {
+        const answer = await myModels(["edit", modelParam(req), ...fieldArgs(await body(req, anyModelFields))]);
+        broadcast({ type: "models", data: answer });
+        return json(answer);
+      }),
+      DELETE: api(async (req) => {
+        const answer = await myModels(["remove", modelParam(req)]);
+        broadcast({ type: "models", data: answer });
+        return json(answer);
+      }),
     },
     "/api/models/:id/photo": { GET: api(async (req) => new Response(Bun.file(await modelPhoto(modelParam(req))), { headers: { "cache-control": "private, max-age=31536000, immutable" } })) },
     "/api/videos/:name": {
@@ -515,10 +760,13 @@ const server = Bun.serve({
         await rm(path.replace(/\.mp4$/, "_metadata.json"), { force: true });
         await rm(path.replace(/\.mp4$/, "_project.json"), { force: true });
         await rm(join(OUTPUT, ".posters", req.params.name!.replace(/\.mp4$/, ".jpg")), { force: true });
+        broadcast({ type: "videos" });
         return json({ deleted: req.params.name });
       }),
     },
     "/api/videos/:name/project": { GET: api(async (req) => json(await videoProject(req.params.name))) },
+    "/api/projects/:name/assets": { GET: api(async (req) => json(await projectAssets(req.params.name))) },
+    "/api/projects/:name/file/:file": { GET: api((req) => new Response(Bun.file(projectAssetPath(req.params.name, req.params.file)))) },
     "/api/videos/:name/poster": { GET: api(async (req) => new Response(Bun.file(await poster(req.params.name)))) },
     "/api/videos/:name/file": {
       GET: api((req) => {
@@ -528,7 +776,26 @@ const server = Bun.serve({
       }),
     },
   },
-  fetch: () => json({ error: "not found" }, 404),
+  fetch(req, srv) {
+    if (new URL(req.url).pathname === "/api/ws") {
+      if (!allowed(req, cfg.allowedHosts)) return json({ error: "forbidden" }, 403);
+      if (srv.upgrade(req)) return undefined;
+      return json({ error: "WebSocket upgrade failed" }, 400);
+    }
+    return json({ error: "not found" }, 404);
+  },
+  websocket: {
+    open(ws) {
+      sockets.add(ws);
+      ws.send(JSON.stringify({ type: "job", job, queue }));
+    },
+    message() {
+      // Server-push channel; client commands go through typed HTTP routes.
+    },
+    close(ws) {
+      sockets.delete(ws);
+    },
+  },
 });
 
 console.log(`Faceless Shorts is at ${server.url}${phone}`);

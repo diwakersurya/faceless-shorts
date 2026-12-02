@@ -24,7 +24,6 @@ from faceless_shorts.config import (
     DEFAULT_FPS,
     ART_STYLES,
     DEFAULT_IMAGE_ENGINE,
-    MFLUX_MODELS,
     PHOTO_IMAGE_ENGINES,
 )
 from faceless_shorts.my_models import Model, with_models
@@ -56,16 +55,6 @@ class VisualManager:
         os.makedirs(self.cache_dir, exist_ok=True)
 
     # ------------------------------------------------------------------ IMAGES
-    def _pollinations_url(self, prompt: str, model: str, seed: int) -> str:
-        style_config = ART_STYLES.get(self.art_style, ART_STYLES["hyperreal"])
-        enhanced_prompt = f"{prompt}, {style_config['prompt_suffix']}"
-        encoded_prompt = urllib.parse.quote(enhanced_prompt)
-        return (
-            f"https://image.pollinations.ai/prompt/{encoded_prompt}"
-            f"?width={self.width}&height={self.height}"
-            f"&model={model}&seed={seed}&nologo=true"
-        )
-
     def generate_ai_image(
         self,
         prompt: str,
@@ -76,47 +65,15 @@ class VisualManager:
         fallback: bool = True,
     ) -> Optional[str]:
         """
-        Generate a vertical AI image using the selected free engine:
-          - pollinations: keyless cloud Flux generation
-          - comfyui: local ComfyUI instance (private, GPU, free)
-          - flux2-klein / z-image-turbo: local image model on Apple Silicon (private, free)
+        Generate a vertical AI image using the selected engine:
           - gemini: Google's online image model (paid per image)
           - procedural: offline Pillow canvas (zero network)
-        Always degrades to the procedural canvas so rendering never fails.
-        *models*: your models the scene shows. Engines in PHOTO_IMAGE_ENGINES get their photos; the
-        others (and every fallback) get them described in the prompt.
-        fallback=False: None when the chosen engine fails, instead of another engine's picture or the plain canvas.
+        Always degrades to the procedural canvas when fallback=True so rendering never fails.
         """
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        chosen_seed = seed if seed is not None else random.randint(1000, 999999)
         photos = [m.photo for m in models] if self.engine in PHOTO_IMAGE_ENGINES else []
         photo_prompt = with_models(prompt, models, photos=True) if photos else prompt
-        prompt = with_models(prompt, models, photos=False)  # what every engine without the photos gets
-
-        if self.engine in MFLUX_MODELS:
-            from faceless_shorts.integrations import MfluxClient
-            style_config = ART_STYLES.get(self.art_style, ART_STYLES["hyperreal"])
-            full_prompt = f"{photo_prompt if photos else prompt}, {style_config['prompt_suffix']}"
-            portrait = self.height >= self.width
-            # Local mflux takes ~35s per image; cache by prompt/model/seed/photos so re-renders reuse them.
-            key = "|".join([self.engine, full_prompt, str(portrait), str(chosen_seed), *map(_file_hash, photos)])
-            cached = os.path.join(self.cache_dir, f"{self.engine}_{hashlib.sha1(key.encode()).hexdigest()[:16]}.jpg")
-            if os.path.exists(cached):
-                shutil.copyfile(cached, output_path)
-                return output_path
-            path = MfluxClient(self.engine).generate(
-                prompt=full_prompt,
-                output_path=cached,
-                seed=chosen_seed,
-                portrait=portrait,
-                refs=photos,
-            )
-            if path and os.path.exists(cached):
-                shutil.copyfile(cached, output_path)
-                return output_path
-            if not fallback:
-                return None
-            print("    [!] Local image model unavailable, falling back to Pollinations Flux.")
+        prompt = with_models(prompt, models, photos=False)
 
         if self.engine == "gemini":
             from faceless_shorts.integrations import GeminiClient
@@ -132,52 +89,7 @@ class VisualManager:
                 return output_path
             if not fallback:
                 return None
-            print("    [!] Gemini image unavailable, falling back to Pollinations Flux.")
-
-        if self.engine == "comfyui":
-            try:
-                from faceless_shorts.integrations import ComfyUIClient
-                client = ComfyUIClient()
-                path = client.generate(
-                    prompt=prompt,
-                    output_path=output_path,
-                    width=self.width,
-                    height=self.height,
-                    seed=chosen_seed,
-                )
-                if path and os.path.exists(path):
-                    with Image.open(path) as img:
-                        img.verify()
-                    return path
-                print("    [!] ComfyUI unavailable, falling back to Pollinations Flux.")
-            except Exception as e:
-                print(f"    [!] ComfyUI engine failed ({e}), falling back to Pollinations Flux.")
-            if not fallback:
-                return None
-
-        if self.engine != "procedural":
-            style_config = ART_STYLES.get(self.art_style, ART_STYLES["hyperreal"])
-            url = self._pollinations_url(prompt, model, chosen_seed)
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
-            }
-            max_retries = 3
-            for attempt in range(max_retries):
-                try:
-                    req = urllib.request.Request(url, headers=headers)
-                    with urllib.request.urlopen(req, timeout=35) as response:
-                        with open(output_path, "wb") as f:
-                            f.write(response.read())
-
-                    # Validate image file integrity
-                    with Image.open(output_path) as img:
-                        img.verify()
-
-                    return output_path
-                except Exception as e:
-                    time.sleep(2)
-                    if attempt == max_retries - 1:
-                        print(f"    [!] Warning: Visual generation failed ({e}). Using sleek procedural canvas.")
+            print("    [!] Gemini image unavailable, falling back to procedural canvas.")
 
         return self.generate_procedural_background(output_path, prompt) if fallback else None
 
@@ -202,9 +114,6 @@ class VisualManager:
             except Exception:
                 return {job["output_path"]: self.generate_procedural_background(
                     output_path=job["output_path"], topic=job.get("prompt", ""))}
-
-        if self.engine in MFLUX_MODELS:
-            max_workers = 1  # one local model at a time: each copy would need its own memory
 
         results: Dict[str, str] = {}
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -279,18 +188,16 @@ class VisualManager:
         fps: Optional[int] = None,
         width: Optional[int] = None,
         height: Optional[int] = None,
-        engine: str = "fastmetal",
+        engine: str = "gemini",
         models: Sequence[Model] = (),
         start_image: Optional[str] = None,
     ) -> Optional[str]:
         """
-        Generate a real-motion scene clip with a video model (*engine*: the local FastMetal
-        model, or "gemini" for Google's online one) and fit it to the canvas, frame rate and
-        scene duration. Returns None on any failure so the caller can fall back to the
-        image + Ken Burns path. *models*: your models the scene shows, described in the prompt;
-        *start_image* (Gemini only): the picture the clip opens on, which already shows them.
+        Generate a real-motion scene clip with a video engine ("gemini" or "stock") and fit it to
+        the canvas, frame rate and scene duration. Returns None on any failure so the caller can
+        fall back to the image + Ken Burns path.
         """
-        from faceless_shorts.integrations import FastMetalClient, FASTMETAL_FPS, GeminiClient
+        from faceless_shorts.integrations import GeminiClient
 
         fps = fps or self.fps
         width = width or self.width
@@ -306,7 +213,6 @@ class VisualManager:
 
         if engine == "stock":
             from faceless_shorts.integrations import StockBRoll
-            # Use first 6 meaningful words of the visual prompt as a stock search query.
             query = " ".join(prompt.replace(",", " ").split()[:6])
             key = f"stock|{query}|{portrait}"
             raw_path = os.path.join(self.cache_dir, f"stock_{hashlib.sha1(key.encode()).hexdigest()[:16]}.mp4")
@@ -317,19 +223,16 @@ class VisualManager:
                 shutil.copyfile(downloaded, raw_path)
             return self.fit_custom_video_clip(raw_path, output_video_path, duration, fps=fps, width=width, height=height)
 
-        if engine == "gemini":
-            client = GeminiClient()
-            full_prompt += ". No captions or text on screen."  # the subtitles are added later, by this tool
-            clip_seconds = float(client.seconds_for(duration))
-            made_by = [str(clip_seconds), str(portrait), client.model("video"), client.video_resolution(),
-                       *([_file_hash(start_image)] if start_image else [])]
-        else:
-            client = FastMetalClient()
-            frames = FastMetalClient.frames_for(duration)
-            clip_seconds = frames / FASTMETAL_FPS
-            made_by = [str(frames), str(portrait), *FastMetalClient.extra_args()]
+        if engine != "gemini":
+            return None
 
-        # A clip costs minutes (FastMetal) or money (Gemini), so raw clips are cached by what produced them.
+        client = GeminiClient()
+        full_prompt += ". No captions or text on screen."  # the subtitles are added later, by this tool
+        clip_seconds = float(client.seconds_for(duration))
+        made_by = [str(clip_seconds), str(portrait), client.model("video"), client.video_resolution(),
+                   *([_file_hash(start_image)] if start_image else [])]
+
+        # A clip costs money (Gemini), so raw clips are cached by what produced them.
         key = "|".join([full_prompt, *made_by])
         raw_path = os.path.join(self.cache_dir, f"{engine}_{hashlib.sha1(key.encode()).hexdigest()[:16]}.mp4")
         if not os.path.exists(raw_path):

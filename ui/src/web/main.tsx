@@ -10,6 +10,9 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { queryClient } from "./queries";
+import { connectSocket } from "./ws";
+
+connectSocket();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

@@ -98,7 +98,7 @@ class TestLibrary(ModelsTestCase):
 
 class TestEngines(ModelsTestCase):
     def test_which_engines_use_the_photo(self):
-        self.assertEqual(PHOTO_IMAGE_ENGINES, {"gemini", "flux2-klein"})
+        self.assertEqual(PHOTO_IMAGE_ENGINES, {"gemini"})
         self.assertEqual(PHOTO_VIDEO_ENGINES, {"gemini", "stickman"})
 
     def test_mflux_switches_to_the_edit_command_for_references(self):

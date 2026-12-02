@@ -15,6 +15,7 @@ VOICES = {
     "christopher": {
         "id": "en-US-ChristopherNeural",
         "gender": "male",
+        "age": "older",
         "vibe": "Deep, mysterious, authoritative",
         "language": "en",
         "recommended_for": ["dark_psychology", "stoicism", "mystery", "horror", "fitness"]
@@ -22,27 +23,55 @@ VOICES = {
     "guy": {
         "id": "en-US-GuyNeural",
         "gender": "male",
+        "age": "young",
         "vibe": "Energetic, engaging, conversational",
         "language": "en",
         "recommended_for": ["facts", "tech", "lifehacks", "science", "motivation"]
     },
+    "andrew": {
+        "id": "en-US-AndrewNeural",
+        "gender": "male",
+        "age": "adult",
+        "vibe": "Warm, friendly, natural dad or host",
+        "language": "en",
+        "recommended_for": ["storytelling", "family", "educational", "podcasts"]
+    },
     "aria": {
         "id": "en-US-AriaNeural",
         "gender": "female",
+        "age": "adult",
         "vibe": "Clear, professional, articulate",
         "language": "en",
         "recommended_for": ["documentary", "history", "educational", "storytelling"]
     },
+    "emma": {
+        "id": "en-US-EmmaNeural",
+        "gender": "female",
+        "age": "adult",
+        "vibe": "Warm, caring, expressive mother or narrator",
+        "language": "en",
+        "recommended_for": ["storytelling", "family", "relationships", "wholesome"]
+    },
     "jenny": {
         "id": "en-US-JennyNeural",
         "gender": "female",
+        "age": "young",
         "vibe": "Natural, youthful, friendly",
         "language": "en",
         "recommended_for": ["lifestyle", "social", "relationships", "wholesome"]
     },
+    "ana": {
+        "id": "en-US-AnaNeural",
+        "gender": "female",
+        "age": "child",
+        "vibe": "Cute, curious, lively child voice",
+        "language": "en",
+        "recommended_for": ["kids", "child", "stories", "wholesome"]
+    },
     "eric": {
         "id": "en-US-EricNeural",
         "gender": "male",
+        "age": "adult",
         "vibe": "Confident, direct, punchy",
         "language": "en",
         "recommended_for": ["motivation", "finance", "business", "hustle", "fitness"]
@@ -50,14 +79,16 @@ VOICES = {
     "ryan": {
         "id": "en-GB-RyanNeural",
         "gender": "male",
-        "vibe": "Sophisticated British accent, cinematic",
+        "age": "older",
+        "vibe": "Sophisticated British accent, cinematic, wise",
         "language": "en",
         "recommended_for": ["history", "nature", "mythology", "philosophy"]
     },
     "sonia": {
         "id": "en-GB-SoniaNeural",
         "gender": "female",
-        "vibe": "Refined British female, storytelling",
+        "age": "older",
+        "vibe": "Refined British female, mature storytelling",
         "language": "en",
         "recommended_for": ["true_crime", "drama", "literature"]
     },
@@ -227,7 +258,7 @@ LANGUAGES = {
     "en": {
         "name": "English",
         "default_voice": "christopher",
-        "voices": ["christopher", "guy", "aria", "eric", "ryan", "jenny", "sonia"],
+        "voices": ["christopher", "andrew", "guy", "eric", "ryan", "aria", "emma", "jenny", "sonia", "ana"],
         "recommended_font": "Arial Black"
     },
     "hi": {
@@ -1122,6 +1153,13 @@ DEFAULT_GEMINI_VIDEO_RESOLUTION = "720p"  # GEMINI_VIDEO_RESOLUTION changes it
 def _gemini_label(kind: str) -> str:
     return f"{GEMINI_MODELS[kind]['name']} ({GEMINI_MODELS[kind]['about']})"
 
+# Online text models offered in the story model dropdown (all served by one Gemini API key).
+GEMINI_TEXT_MODELS = {
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen (balanced, default)",
+    "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite (fastest)",
+    "gemini-3.5-pro": "Gemini 3.5 Pro (deeper storytelling)",
+}
+
 # Who writes the script for a custom topic. `auto` is the tool's own library and writer.
 SCRIPT_ENGINES = {
     "auto": "Built-in script writer (a local LLM when one is running)",
@@ -1148,15 +1186,46 @@ GEMINI_VOICES = {
 }
 DEFAULT_GEMINI_VOICE = "Charon"
 
-# Image generation engines (free, except Gemini). `procedural` is the offline fallback.
+# Gender and age traits for Gemini voices so characters can be auto-cast accurately.
+GEMINI_VOICE_TRAITS = {
+    "Zephyr": {"gender": "female", "age": "young"},
+    "Puck": {"gender": "male", "age": "young"},
+    "Charon": {"gender": "male", "age": "older"},
+    "Kore": {"gender": "female", "age": "adult"},
+    "Fenrir": {"gender": "male", "age": "young"},
+    "Leda": {"gender": "female", "age": "child"},
+    "Orus": {"gender": "male", "age": "adult"},
+    "Aoede": {"gender": "female", "age": "young"},
+    "Callirrhoe": {"gender": "female", "age": "adult"},
+    "Autonoe": {"gender": "female", "age": "young"},
+    "Enceladus": {"gender": "male", "age": "adult"},
+    "Iapetus": {"gender": "male", "age": "adult"},
+    "Umbriel": {"gender": "male", "age": "adult"},
+    "Algieba": {"gender": "male", "age": "adult"},
+    "Despina": {"gender": "female", "age": "adult"},
+    "Erinome": {"gender": "female", "age": "adult"},
+    "Algenib": {"gender": "male", "age": "older"},
+    "Rasalgethi": {"gender": "male", "age": "older"},
+    "Laomedeia": {"gender": "female", "age": "young"},
+    "Achernar": {"gender": "female", "age": "adult"},
+    "Alnilam": {"gender": "male", "age": "adult"},
+    "Schedar": {"gender": "male", "age": "adult"},
+    "Gacrux": {"gender": "female", "age": "older"},
+    "Pulcherrima": {"gender": "male", "age": "young"},
+    "Achird": {"gender": "male", "age": "young"},
+    "Zubenelgenubi": {"gender": "male", "age": "adult"},
+    "Vindemiatrix": {"gender": "female", "age": "older"},
+    "Sadachbia": {"gender": "male", "age": "young"},
+    "Sadaltager": {"gender": "male", "age": "older"},
+    "Sulafat": {"gender": "female", "age": "adult"},
+}
+
+# Image generation engines. `procedural` is the offline fallback.
 IMAGE_ENGINES = {
-    "pollinations": "Pollinations.ai Flux (free, keyless cloud)",
-    "comfyui": "Local ComfyUI (github.com/comfyanonymous/ComfyUI, free & private)",
-    **{key: f"{model['name']} ({model['about']})" for key, model in MFLUX_MODELS.items()},
     "gemini": _gemini_label("image"),
     "procedural": "Offline procedural Pillow canvas (zero network)"
 }
-DEFAULT_IMAGE_ENGINE = "pollinations"
+DEFAULT_IMAGE_ENGINE = "gemini"
 
 # Your models (my_models.py): what each kind is called in a prompt. People get their face drawn in stick-figure scenes.
 MODEL_KINDS = {"man": "a man", "woman": "a woman", "boy": "a boy", "girl": "a girl", "object": "an object"}
@@ -1164,7 +1233,7 @@ PEOPLE_KINDS = {"man", "woman", "boy", "girl"}
 
 # Engines that look at a model's photo; every other engine gets the model's description as words.
 # Gemini video starts from the scene's image (made with the photo), stick figures wear the face.
-PHOTO_IMAGE_ENGINES = {"gemini", *(key for key, spec in MFLUX_MODELS.items() if spec.get("edit_command"))}
+PHOTO_IMAGE_ENGINES = {"gemini"}
 PHOTO_VIDEO_ENGINES = {"gemini", "stickman"}
 
 # Scene video engines. `none` keeps the classic still image + Ken Burns motion.
@@ -1172,7 +1241,6 @@ VIDEO_ENGINES = {
     "none": "Still image + Ken Burns camera motion",
     "stickman": "Stick figures drawn by code (instant, free & offline, real motion)",
     "stock": "Stock B-roll clips (Pexels / Pixabay, free key, real motion)",
-    "fastmetal": "Local FastMetal 1.3B text-to-video (Apple Silicon, free & private, real motion)",
     "gemini": _gemini_label("video"),
 }
 DEFAULT_VIDEO_ENGINE = "none"

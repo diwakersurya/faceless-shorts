@@ -341,6 +341,7 @@ def _figure(
     face: str = "neutral",
     character: str = "default",
     has_photo_head: bool = False,
+    talking: float = 0.0,
 ) -> Dict[str, object]:
     """Draw one figure standing at x on the ground line. Returns where its head, head radius, and hands ended up."""
     is_kid = character in ("kid", "girl")
@@ -440,7 +441,12 @@ def _figure(
             line([(ex - 11 * FIG * hs, ey - 22 * FIG * hs), (ex + 11 * FIG * hs, ey - 26 * FIG * hs)], width=thin)
 
     mx, my = head[0] + facing * 22 * FIG * hs, head[1] + 20 * FIG * hs
-    if face in ("happy", "sad"):
+    if talking > 0.08:
+        # Word-synced speaking mouth: width and height track the syllable openness curve.
+        rx = (9 + 8 * talking) * FIG * hs
+        ry = (2.5 + 11.5 * talking) * FIG * hs
+        d.ellipse([(mx - rx) * S, (my - ry + 4 * FIG * hs) * S, (mx + rx) * S, (my + ry + 4 * FIG * hs) * S], fill=INK, outline=INK, width=thin)
+    elif face in ("happy", "sad"):
         my = head[1] + (16 if face == "happy" else 30) * FIG * hs
         box = [(mx - 20 * FIG * hs) * S, (my - 12 * FIG * hs) * S, (mx + 20 * FIG * hs) * S, (my + 12 * FIG * hs) * S]
         start, end = (20, 160) if face == "happy" else (200, 340)  # lower half of the box smiles, upper half frowns
@@ -639,8 +645,39 @@ def _prop(img: Image.Image, d: ImageDraw.ImageDraw, cx: float, k: float, photo: 
     d.rounded_rectangle([left, top, left + side, top + side], radius=int(14 * S * k), outline=INK, width=int(9 * S))
 
 
+def _syllable_count(word: str) -> int:
+    """Rough syllable count for lip-sync modulation across Latin and non-Latin scripts."""
+    cleaned = re.sub(r"[^a-zA-Z]", "", word)
+    if cleaned:
+        groups = re.findall(r"[aeiouyAEIOUY]+", cleaned)
+        count = len(groups)
+        if cleaned.lower().endswith("e") and count > 1:
+            count -= 1
+        return max(1, min(count, 5))
+    # Non-Latin scripts (Hindi, Japanese, Arabic, etc.): estimate ~1 syllable per 2-3 chars
+    alnum = re.sub(r"\W+", "", word)
+    return max(1, min((len(alnum) + 1) // 2, 5)) if alnum else 1
+
+
+def _mouth_openness(t: float, speech_words: Optional[Sequence[Tuple[float, float, str]]]) -> float:
+    """Return mouth openness in [0, 1] synchronized to actual spoken word intervals and syllables."""
+    if speech_words is None:
+        return 0.5 + 0.5 * sin(22 * t)
+    for start, end, word in speech_words:
+        if start <= t <= end:
+            dur = max(end - start, 0.04)
+            u = _clamp((t - start) / dur)
+            syls = _syllable_count(word)
+            env = math.sin(math.pi * u) ** 0.5
+            pulse = abs(math.sin(math.pi * u * syls))
+            return _clamp(0.22 + 0.78 * env * (0.35 + 0.65 * pulse))
+    return 0.0
+
+
 def draw_frame(t: float, plan: Dict[str, Optional[str]], duration: float, walk_in: bool = False,
-               cast: Optional[Dict[str, Optional[Image.Image]]] = None) -> Image.Image:
+               cast: Optional[Dict[str, Optional[Image.Image]]] = None,
+               speaking: Optional[str] = None,
+               speech_words: Optional[Sequence[Tuple[float, float, str]]] = None) -> Image.Image:
     """One frame of a scene, t seconds in, on the supersampled design canvas. *cast* (from your models):
     "main" and "other" are round faces for the two figures, "prop" an object's square photo."""
     cast = cast or {}
@@ -671,11 +708,13 @@ def draw_frame(t: float, plan: Dict[str, Optional[str]], duration: float, walk_i
         pose, x = _mix(_p(dy=breathe), ACTIONS[action](max(t - main_start, 0.0)), blend), main_x
     main_char = plan.get("character") or "default"
     other_char = plan.get("other_character") or "default"
+    talk_pulse = _mouth_openness(t, speech_words) if speaking else 0.0
     main = _figure(
         d, x, pose, 1,
         _FACES.get(action, "neutral") if blend > 0.5 else "neutral",
         character=main_char,
         has_photo_head=cast.get("main") is not None,
+        talking=talk_pulse if speaking == "main" and (speech_words is not None or t >= arrive) else 0.0,
     )
     if cast.get("main") is not None:
         _photo_head(img, d, main["head"], cast["main"])
@@ -689,6 +728,7 @@ def draw_frame(t: float, plan: Dict[str, Optional[str]], duration: float, walk_i
             _FACES.get(other, "neutral") if k_other > 0.5 else "neutral",
             character=other_char,
             has_photo_head=cast.get("other") is not None,
+            talking=talk_pulse if speaking == "other" else 0.0,
         )
         if cast.get("other") is not None:
             _photo_head(img, d, second["head"], cast["other"])
@@ -715,6 +755,8 @@ def render_clip(
     storyboard: Optional[Dict] = None,
     index: int = 0,
     models: Sequence = (),
+    speaking: Optional[str] = None,
+    speech_words: Optional[Sequence[Tuple[float, float, str]]] = None,
 ) -> Optional[str]:
     """
     Draw scene number index (0-based) as a stick-figure clip of the given length and size.
@@ -755,7 +797,9 @@ def render_clip(
         # ponytail: one frame at a time on one core, about 15 frames a second; draw scenes in
         # parallel processes if a 60 fps render gets too slow.
         for i in range(frames):
-            frame = draw_frame(i / fps, plan, duration, walk_in=index == 0, cast=cast)
+            frame = draw_frame(
+                i / fps, plan, duration, walk_in=index == 0, cast=cast, speaking=speaking, speech_words=speech_words
+            )
             frame = frame.reduce(S) if (width, height) == (W, H) else frame.resize((width, height), Image.LANCZOS)
             ffmpeg.stdin.write(frame.tobytes())
         ffmpeg.stdin.close()

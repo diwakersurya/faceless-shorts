@@ -105,31 +105,27 @@ class TestDirectorControls(unittest.TestCase):
         self.assertIn("stick", text)
         self.assertIn("meditate", text)
 
+    def test_brief_story_turns_directly_into_scenes_without_clickbait(self):
+        story = (
+            "A tired kid keeps scrolling his phone at midnight.\n"
+            "His mom opens the door and asks why he is awake.\n"
+            "He hides the phone under the pillow and pretends to snore.\n"
+            "Then his alarm rings for his 8 AM exam."
+        )
+        script = create_or_get_script(story, language="en", use_llm=False)
+        self.assertEqual(len(script.scenes), 4)
+        self.assertNotIn("brutal truth", script.title.lower())
+        self.assertNotIn("nobody tells you", script.scenes[0].text.lower())
+        self.assertIn("tired kid", script.scenes[0].text.lower())
+        self.assertIn("8 am exam", script.scenes[3].text.lower())
+
     def test_create_or_get_script_respects_scene_count_for_builtin_builder(self):
         script = create_or_get_script("quantum tea brewing", language="en", use_llm=False, scene_count=3)
         self.assertEqual(len(script.scenes), 3)
 
-    def test_mflux_images_are_cached_by_prompt_and_seed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            vm = VisualManager(cache_dir=os.path.join(tmp, "cache"), engine="flux2-klein")
-            calls = []
-
-            def fake_generate(self_client, prompt, output_path, seed=None, portrait=True, refs=()):
-                calls.append((prompt, seed))
-                with open(output_path, "wb") as f:
-                    f.write(b"fake-jpg-bytes")
-                return output_path
-
-            with mock.patch("faceless_shorts.integrations.MfluxClient.generate", fake_generate):
-                out1 = os.path.join(tmp, "s1.jpg")
-                out2 = os.path.join(tmp, "s2.jpg")
-                vm.generate_ai_image("a red fox at dawn", out1, seed=1234)
-                vm.generate_ai_image("a red fox at dawn", out2, seed=1234)
-            self.assertEqual(len(calls), 1)
-            self.assertTrue(os.path.exists(out2))
-
     def test_stock_engine_registered_and_options_json_includes_new_fields(self):
         self.assertIn("stock", VIDEO_ENGINES)
+        self.assertNotIn("fastmetal", VIDEO_ENGINES)
         buf = io.StringIO()
         with redirect_stdout(buf):
             cli.print_options()
@@ -138,8 +134,41 @@ class TestDirectorControls(unittest.TestCase):
         self.assertIn("vfx", opts)
         self.assertIn("motions", opts)
         self.assertIn("stickActions", opts)
+        self.assertIn("scriptModels", opts)
+        self.assertNotIn("fastmetal", opts)
         self.assertTrue(any(e["value"] == "stock" for e in opts["videoEngines"]))
+        self.assertFalse(any(e["value"] == "fastmetal" for e in opts["videoEngines"]))
+        self.assertFalse(any(e["value"] in ("comfyui", "flux2-klein", "z-image-turbo") for e in opts["imageEngines"]))
         self.assertIn("preview", opts["subtitleStyles"][0])
+
+    def test_dialogue_mode_and_stickman_speaking_animation(self):
+        plan = stickman.storyboard_for("", 0, {"action": "talk", "other": "angry", "character": "kid", "other_character": "lady"})
+        for speaker in (None, "main", "other"):
+            frame = stickman.draw_frame(1.5, plan, 4.0, speaking=speaker)
+            self.assertEqual(frame.size, (stickman.W * stickman.S, stickman.H * stickman.S))
+        renderer = VideoRenderer(speech_mode="dialogue", other_voice="aria", subtitles_enabled=False)
+        self.assertEqual(renderer.speech_mode, "dialogue")
+        self.assertEqual(renderer.other_voice, "aria")
+        self.assertFalse(renderer.subtitles_enabled)
+
+    def test_voice_meta_save_and_load_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            renderer = VideoRenderer(work_dir=tmp)
+            voice_file = os.path.join(tmp, "master_voice.mp3")
+            with open(voice_file, "wb") as f:
+                f.write(b"fake-audio")
+            words = [WordTimestamp("Hello", 0.0, 0.5, 0.5), WordTimestamp("world", 0.6, 1.1, 0.5)]
+            timings = [(0.0, 0.6, 0.6), (0.6, 1.2, 0.6)]
+            renderer._save_voice_meta(voice_file, 1.2, words, timings)
+            loaded = renderer._load_voice_meta(2)
+            self.assertIsNotNone(loaded)
+            audio_path, loaded_words, dur, loaded_timings = loaded
+            self.assertEqual(audio_path, voice_file)
+            self.assertEqual(len(loaded_words), 2)
+            self.assertAlmostEqual(dur, 1.2)
+            self.assertEqual(len(loaded_timings), 2)
+            # Scene count mismatch invalidates cached voiceover
+            self.assertIsNone(renderer._load_voice_meta(3))
 
     def test_cli_script_command_outputs_valid_json(self):
         buf = io.StringIO()
@@ -151,6 +180,7 @@ class TestDirectorControls(unittest.TestCase):
             scenes=4,
             tone="curious",
             stickman=False,
+            dialogue=False,
             json=True,
         )
         with redirect_stdout(buf):
@@ -158,6 +188,46 @@ class TestDirectorControls(unittest.TestCase):
         data = json.loads(buf.getvalue())
         self.assertEqual(len(data["scenes"]), 4)
         self.assertIn("title", data)
+
+    def test_direction_instructions_dialogue_vs_narrator(self):
+        from faceless_shorts.script_generator import _direction_instructions
+
+        dialogue_hint = _direction_instructions(4, "funny", False, dialogue_mode=True)
+        self.assertIn("DIALOGUE MODE", dialogue_hint)
+        self.assertNotIn("NARRATOR MODE", dialogue_hint)
+
+        narrator_hint = _direction_instructions(4, "funny", False, dialogue_mode=False)
+        self.assertIn("NARRATOR MODE", narrator_hint)
+        self.assertNotIn("DIALOGUE MODE", narrator_hint)
+
+    def test_visual_fingerprint_reuses_visuals_across_language_variants(self):
+        from faceless_shorts.script_generator import Scene
+
+        with tempfile.TemporaryDirectory() as tmp:
+            renderer = VideoRenderer(work_dir=tmp)
+            en_scene = Scene(index=1, text="Hello world", visual_prompt="Warm cozy bedroom at night", motion="pan_left")
+            hi_scene = Scene(index=1, text="नमस्ते दुनिया", visual_prompt="Warm cozy bedroom at night", motion="pan_left")
+            edited_visual = Scene(index=1, text="नमस्ते दुनिया", visual_prompt="Sunny rooftop in the morning", motion="pan_left")
+
+            # Changing only spoken text / language keeps the exact same fingerprint for image & AI video scenes
+            self.assertEqual(
+                renderer._scene_visual_fingerprint(en_scene, "cozy anime", "none", []),
+                renderer._scene_visual_fingerprint(hi_scene, "cozy anime", "none", []),
+            )
+            self.assertEqual(
+                renderer._scene_visual_fingerprint(en_scene, "cozy anime", "gemini", []),
+                renderer._scene_visual_fingerprint(hi_scene, "cozy anime", "gemini", []),
+            )
+            # Changing visual_prompt invalidates ONLY that scene
+            self.assertNotEqual(
+                renderer._scene_visual_fingerprint(hi_scene, "cozy anime", "none", []),
+                renderer._scene_visual_fingerprint(edited_visual, "cozy anime", "none", []),
+            )
+            # Stickman includes spoken text so lip-sync updates for the new language
+            self.assertNotEqual(
+                renderer._scene_visual_fingerprint(en_scene, "cozy anime", "stickman", []),
+                renderer._scene_visual_fingerprint(hi_scene, "cozy anime", "stickman", []),
+            )
 
 
 if __name__ == "__main__":

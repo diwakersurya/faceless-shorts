@@ -10,25 +10,14 @@ import { settings } from "../../shared/schema";
 import type { Options } from "../api";
 import { useSaveSettings } from "../queries";
 
-/** What this computer needs for the AI engines: where the local video model lives, and the key for Google's online models. The dialog stays open after saving, to show what was found. */
+/** Settings for this computer: the Gemini API key for Google's online models. */
 export function SettingsDialog({ options, onClose }: { options: Options; onClose: () => void }) {
   const save = useSaveSettings();
-  const [value, setValue] = useState(options.settings.fastmetalHome);
   const [key, setKey] = useState(""); // a saved key is never sent to the page, so the field starts empty
   const [keyShown, setKeyShown] = useState(false);
-  const parsed = settings.safeParse({ fastmetalHome: value, ...(key.trim() ? { geminiKey: key } : {}) });
+  const parsed = settings.safeParse(key.trim() ? { geminiKey: key } : {});
   const problem = (field: string) => (parsed.success ? undefined : parsed.error.issues.find((i) => i.path[0] === field)?.message);
-  const changed = value.trim() !== options.settings.fastmetalHome;
-  const ready = parsed.success && (changed || key.trim() !== "") && !save.isPending;
-  const { available, home, missing, fix } = options.fastmetal;
-  const status = problem("fastmetalHome")
-    ? ({ type: "error", message: problem("fastmetalHome") } as const)
-    : changed
-      ? undefined // not checked yet: the answer comes after saving
-      : available
-        ? ({ type: "success", message: `FastMetal found in ${home}` } as const)
-        : // Says exactly what is not there and the command that puts it there: a missing folder, code, environment or model.
-          ({ type: "warning", message: `Not ready: ${missing} does not exist. ${fix}` } as const);
+  const ready = parsed.success && key.trim() !== "" && !save.isPending;
   const { configured, source, ending } = options.gemini;
   const keyStatus = problem("geminiKey")
     ? ({ type: "error", message: problem("geminiKey") } as const)
@@ -47,16 +36,6 @@ export function SettingsDialog({ options, onClose }: { options: Options; onClose
         }}
       >
         <VStack gap={4} paddingInline={4} paddingBlockEnd={4}>
-          <TextInput
-            label="FastMetal folder"
-            value={value}
-            onChange={setValue}
-            hasAutoFocus
-            autoComplete="off"
-            placeholder="~/fastmetal-video"
-            description="The folder on the computer that runs this app, holding FastVideo/ and FastMetal-1.3B-QAD/. It makes the AI video scenes. Leave it empty to use ~/fastmetal-video."
-            status={status}
-          />
           <InputGroup
             label="Gemini API key"
             description="From aistudio.google.com/apikey. Gemini then writes scripts (free) and makes images and video (paid: the key needs billing set up). The key stays on the computer that runs this app."
@@ -65,6 +44,7 @@ export function SettingsDialog({ options, onClose }: { options: Options; onClose
             <TextInput
               label="Key"
               isLabelHidden
+              hasAutoFocus
               type={keyShown ? "text" : "password"}
               value={key}
               onChange={setKey}
@@ -77,7 +57,7 @@ export function SettingsDialog({ options, onClose }: { options: Options; onClose
           </InputGroup>
           {source === "settings" && (
             <HStack>
-              <Button label="Forget the saved key" variant="ghost" size="sm" isDisabled={save.isPending} onClick={() => save.mutate({ fastmetalHome: options.settings.fastmetalHome, geminiKey: "" })} />
+              <Button label="Forget the saved key" variant="ghost" size="sm" isDisabled={save.isPending} onClick={() => save.mutate({ geminiKey: "" })} />
             </HStack>
           )}
           <HStack justify="end" gap={2}>

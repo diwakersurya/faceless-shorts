@@ -1,8 +1,19 @@
 // The one place the web app talks to the server.
 import type { Progress } from "../render";
-import type { DraftScript, ModelFields, RenderRequest, ScriptRequest, Settings } from "../shared/schema";
+import type {
+  CreateStoryboardPayload,
+  DraftScript,
+  ModelFields,
+  RenderRequest,
+  ReviseScriptRequest,
+  ScriptRequest,
+  Settings,
+  UpdateStoryboardPayload,
+} from "../shared/schema";
+import type { SavedStoryboard } from "../storyboards";
 
-export type Choice = { value: string; label: string; description?: string | null };
+export type Choice = { value: string; label: string; description?: string | null; gender?: string; age?: string };
+export type ScriptModelChoice = Choice & { engine: string; model?: string; available: boolean };
 export type SubtitlePreview = { font: string; primary: string; highlight: string; outline: string; uppercase: boolean; wordsPerScreen: number };
 export type SubtitleStyleChoice = Choice & { preview?: SubtitlePreview };
 /** usesPhoto: the engine looks at your models' photos; the others get their descriptions as words. */
@@ -24,11 +35,11 @@ export type Options = {
   qualities: Choice[];
   music: string[];
   scriptEngines: Engine[];
+  scriptModels?: ScriptModelChoice[];
   ttsEngines: Engine[];
   imageEngines: Engine[];
   videoEngines: Engine[];
   gemini: { configured: boolean; source: string | null; ending: string | null; voices: Choice[]; defaultVoice: string };
-  fastmetal: { available: boolean; home: string; missing: string | null; fix: string | null; configured: string };
   myModels: { kinds: Choice[]; maxFeatured: number; maxName: number; maxDescription: number; describedByGemini: boolean };
   defaults: {
     language: string;
@@ -63,6 +74,12 @@ export type MyModel = { id: string; name: string; kind: string; description: str
 export type MyModels = { folder: string; models: MyModel[]; changed?: MyModel };
 export type Video = { name: string; size: number; createdAt: number; title: string | null; caption: string | null; tags: string[]; hasProject?: boolean };
 export type SavedProject = { script: DraftScript; project_dir: string; projectName: string | null; settings: Record<string, unknown> };
+export type ProjectAssets = {
+  projectName: string;
+  voice: { durationSec: number; sceneDurations: number[]; url: string; updatedAt: number } | null;
+  scenes: { index: number; imageUrl: string | null; clipUrl: string | null }[];
+};
+export type { SavedStoryboard };
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch("/api" + path, init);
@@ -82,6 +99,15 @@ export const api = {
   options: () => call<Options>("/options"),
   saveSettings: (settings: Settings) => call<Settings>("/settings", send("PUT", settings)),
   draftScript: (request: ScriptRequest) => call<{ script: DraftScript }>("/script", send("POST", request)),
+  reviseScript: (request: ReviseScriptRequest) => call<{ script: DraftScript }>("/script/revise", send("POST", request)),
+  storyboards: () => call<{ storyboards: SavedStoryboard[] }>("/storyboards"),
+  createStoryboard: (payload: CreateStoryboardPayload) => call<{ storyboard: SavedStoryboard; storyboards: SavedStoryboard[] }>("/storyboards", send("POST", payload)),
+  updateStoryboard: (id: string, payload: UpdateStoryboardPayload) =>
+    call<{ storyboard: SavedStoryboard; storyboards: SavedStoryboard[] }>(`/storyboards/${encodeURIComponent(id)}`, send("PATCH", payload)),
+  duplicateStoryboard: (id: string, variantLabel?: string) =>
+    call<{ storyboard: SavedStoryboard; storyboards: SavedStoryboard[] }>(`/storyboards/${encodeURIComponent(id)}/duplicate`, send("POST", { variantLabel })),
+  deleteStoryboard: (id: string) =>
+    call<{ deleted: string; storyboards: SavedStoryboard[] }>(`/storyboards/${encodeURIComponent(id)}`, send("DELETE")),
   uploadFile: (file: File) => {
     const form = new FormData();
     form.set("file", file);
@@ -99,6 +125,7 @@ export const api = {
   removeQueued: (id: string) => call<{ job: Job | null; queue: QueuedJob[] }>(`/queue/${encodeURIComponent(id)}`, send("DELETE")),
   videos: () => call<{ videos: Video[] }>("/videos"),
   videoProject: (name: string) => call<SavedProject>(`${at(name)}/project`),
+  projectAssets: (name: string) => call<ProjectAssets>(`/projects/${encodeURIComponent(name)}/assets`),
   deleteVideo: (name: string) => call<{ deleted: string }>(at(name), send("DELETE")),
   videoUrl: (name: string) => `/api${at(name)}/file`,
   posterUrl: (name: string) => `/api${at(name)}/poster`,

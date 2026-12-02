@@ -7,7 +7,7 @@ Includes 12+ pre-built viral niche templates and a Dynamic AI Script Generator f
 import json
 import os
 import re
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from typing import List, Dict, Optional
 
 @dataclass
@@ -26,6 +26,9 @@ class Scene:
     video_engine: Optional[str] = None
     media_path: Optional[str] = None
     headline: Optional[str] = None
+    # Dialogue mode: which character speaks this scene ("main" or "other") and optional explicit voice override.
+    speaker: Optional[str] = None
+    voice: Optional[str] = None
 
 @dataclass
 class VideoScript:
@@ -36,6 +39,10 @@ class VideoScript:
     scenes: List[Scene]
     cta: str
     tags: List[str]
+    # Shared visual continuity guide (setting, palette, character looks) applied across all scenes.
+    visual_style: str = ""
+    # Speaking characters in the reel (e.g. {"Narrator": "calm"} or {"Kid": "playful", "Mom": "warm"}).
+    cast: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict:
         return {
@@ -46,6 +53,8 @@ class VideoScript:
             "scenes": [asdict(s) for s in self.scenes],
             "cta": self.cta,
             "tags": self.tags,
+            "visual_style": self.visual_style,
+            "cast": self.cast,
             "full_text": " ".join(s.text for s in self.scenes)
         }
 
@@ -59,6 +68,8 @@ class VideoScript:
             clean.setdefault("text", "")
             clean.setdefault("visual_prompt", "")
             scenes.append(Scene(**clean))
+        raw_cast = data.get("cast")
+        cast = {str(k): str(v) for k, v in raw_cast.items()} if isinstance(raw_cast, dict) else {}
         return cls(
             title=data.get("title", "Untitled Short"),
             niche=data.get("niche", "general"),
@@ -66,7 +77,9 @@ class VideoScript:
             hook=data.get("hook", ""),
             scenes=scenes,
             cta=data.get("cta", ""),
-            tags=data.get("tags", [])
+            tags=data.get("tags", []),
+            visual_style=str(data.get("visual_style") or ""),
+            cast=cast,
         )
 
 # Pre-built High-Retention Viral Presets (Ready out-of-the-box)
@@ -441,80 +454,118 @@ Output ONLY valid JSON formatted as follows:
 
 class DynamicScriptBuilder:
     """
-    Intelligent Builder that constructs viral, publication-ready scripts
-    for ANY custom topic or niche across multiple languages without requiring pre-stored templates.
+    Offline fallback builder when no LLM is reachable.
+    - If the user provides a brief multi-line / multi-sentence story (2+ beats), splits their
+      actual story directly into scenes without injecting generic clickbait lines.
+    - If the user provides a short topic phrase, builds 5 clean, direct scenes around it.
     """
     @staticmethod
     def build(topic: str, niche: Optional[str] = None, language: str = "en") -> VideoScript:
+        from faceless_shorts.config import SCENE_MOTIONS
+
         clean_topic = topic.strip()
-        niche_key = (niche or re.sub(r"[^\w\s]", "", clean_topic).replace(" ", "_")).lower()
         lang = (language or "en").lower()
 
-        # Localized script lines based on selected language
+        # Check if the input is already a multi-line / multi-sentence story brief.
+        raw_lines = [ln.strip(" -•\t") for ln in clean_topic.splitlines() if ln.strip(" -•\t")]
+        if len(raw_lines) >= 2:
+            beats = raw_lines
+        else:
+            sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", clean_topic) if s.strip()]
+            beats = sentences if len(sentences) >= 2 else []
+
+        if beats:
+            first_words = " ".join(beats[0].split()[:7]).rstrip(".,!?;:।")
+            title = first_words or "Custom Story"
+            niche_key = (niche or re.sub(r"[^\w\s]", "", title).replace(" ", "_")).lower()[:60].strip("_") or "custom"
+            scenes = [
+                Scene(
+                    index=i + 1,
+                    text=beat,
+                    visual_prompt=f"cinematic vertical scene depicting: {beat}, expressive composition, volumetric lighting, 8k",
+                    motion=SCENE_MOTIONS[i % len(SCENE_MOTIONS)],
+                )
+                for i, beat in enumerate(beats[:12])
+            ]
+            lang_tag = {"hi": "#hindi", "es": "#parati", "fr": "#pourtoi"}.get(lang)
+            tags = [f"#{niche_key}", "#shorts", *([lang_tag] if lang_tag else [])]
+            return VideoScript(
+                title=title,
+                niche=niche_key,
+                target_duration=max(15, len(scenes) * 6),
+                hook=scenes[0].text,
+                scenes=scenes,
+                cta="",
+                tags=tags,
+            )
+
+        niche_key = (niche or re.sub(r"[^\w\s]", "", clean_topic).replace(" ", "_")).lower()[:60].strip("_") or "custom"
+
         if lang == "hi":
-            title = f"{clean_topic} का कड़वा सच"
-            hook = f"{clean_topic} के बारे में कोई आपको कड़वा सच नहीं बताता, लेकिन यह रहा।"
-            scene_1_text = f"{clean_topic} के बारे में कोई आपको कड़वा सच नहीं बताता, लेकिन यह रहा।"
-            scene_2_text = f"निन्यानवे प्रतिशत लोग {clean_topic} को गलत तरीके से करते हैं और सोचते हैं कि वे असफल क्यों हुए।"
-            scene_3_text = f"असली रहस्य किसी भी जटिल तरीके को जोड़ने से पहले बुनियादी बातों में महारत हासिल करना है।"
-            scene_4_text = f"एक बार जब आप भटकाव हटाकर हर दिन अभ्यास करते हैं, तो सफलता निश्चित हो जाती है।"
-            scene_5_text = f"इस वीडियो को भूलने से पहले अभी सेव करें और अपने कौशल को निखारने के लिए फॉलो करें।"
-            cta = "इस वीडियो को सेव करें और कमेंट में अपनी राय बताएं।"
-            tags = [f"#{niche_key}", "#shorts", "#hindi", "#viral", "#foryou", "#mindset"]
+            title = f"{clean_topic}"
+            texts = [
+                f"आइए {clean_topic} को करीब से समझते हैं।",
+                f"{clean_topic} की शुरुआत हमेशा एक छोटे लेकिन सही कदम से होती है।",
+                f"जब आप {clean_topic} की बारीकियों पर ध्यान देते हैं, तो फर्क साफ दिखने लगता है।",
+                f"लगातार अभ्यास ही {clean_topic} को आसान और असरदार बनाता है।",
+                f"आप {clean_topic} के बारे में क्या सोचते हैं? कमेंट में बताएं।",
+            ]
+            cta = "कमेंट में अपनी राय बताएं।"
+            tags = [f"#{niche_key}", "#shorts", "#hindi"]
         elif lang == "es":
-            title = f"La Verdad Sobre {clean_topic.title()}"
-            hook = f"Nadie te dice la verdad sobre {clean_topic}, pero aquí está."
-            scene_1_text = f"Nadie te dice la verdad sobre {clean_topic}, pero aquí está."
-            scene_2_text = f"El noventa y nueve por ciento de las personas abordan {clean_topic} al revés y se preguntan por qué fallan."
-            scene_3_text = f"El verdadero secreto es dominar los fundamentos antes de añadir tácticas complicadas."
-            scene_4_text = f"Una vez que eliminas el ruido y eres constante todos los días, los resultados son inevitables."
-            scene_5_text = f"Guarda este video antes de que lo olvides y síguenos para dominar esta habilidad."
-            cta = "Guarda este video y comparte tu opinión en los comentarios."
-            tags = [f"#{niche_key}", "#shorts", "#viral", "#parati", "#motivacion"]
+            title = clean_topic.title()
+            texts = [
+                f"Veamos {clean_topic} de una forma más clara.",
+                f"Todo en {clean_topic} empieza con un paso pequeño pero constante.",
+                f"Cuando prestas atención a los detalles de {clean_topic}, todo cambia.",
+                f"Con práctica diaria, {clean_topic} se vuelve natural.",
+                f"¿Qué opinas sobre {clean_topic}? Cuéntalo en los comentarios.",
+            ]
+            cta = "Cuéntalo en los comentarios."
+            tags = [f"#{niche_key}", "#shorts", "#parati"]
         elif lang == "fr":
-            title = f"La Vérité Sur {clean_topic.title()}"
-            hook = f"Personne ne vous dit la vérité sur {clean_topic}, mais la voici."
-            scene_1_text = f"Personne ne vous dit la vérité sur {clean_topic}, mais la voici."
-            scene_2_text = f"Quatre-vingt-dix-neuf pour cent des gens abordent {clean_topic} à l'envers et s'étonnent d'échouer."
-            scene_3_text = f"Le secret réside dans la maîtrise des principes fondamentaux avant toute tactique compliquée."
-            scene_4_text = f"Une fois le bruit éliminé et une exécution quotidienne, les résultats deviennent inévitables."
-            scene_5_text = f"Enregistrez cette vidéo avant de l'oublier et abonnez-vous pour progresser."
-            cta = "Enregistrez cette vidéo et donnez votre avis en commentaire."
-            tags = [f"#{niche_key}", "#shorts", "#viral", "#pourtoi", "#developpement"]
-        else: # Default English
-            title = f"The Brutal Truth About {clean_topic.title()}"
-            hook = f"Nobody tells you the brutal truth about {clean_topic}, but here it is."
-            scene_1_text = f"Nobody tells you the brutal truth about {clean_topic}, but here it is."
-            scene_2_text = f"Most people chase flashy tricks in {clean_topic} and wonder why nothing sticks after one week."
-            scene_3_text = f"The ones who actually win at {clean_topic} obsess over one boring fundamental that everybody else skips."
-            scene_4_text = f"Stack that one fundamental every single day for ninety days and {clean_topic} starts compounding like interest."
-            scene_5_text = f"Save this before it disappears, and drop a follow if you truly want to win at {clean_topic}."
-            cta = "Save this video right now and drop a follow to master your craft."
-            tags = [f"#{niche_key}", "#shorts", "#viral", "#foryou", "#mindset"]
+            title = clean_topic.title()
+            texts = [
+                f"Regardons {clean_topic} de plus près.",
+                f"Tout commence dans {clean_topic} par un premier pas simple.",
+                f"En observant les détails de {clean_topic}, tout devient plus clair.",
+                f"Avec de la régularité, {clean_topic} porte vite ses fruits.",
+                f"Qu'en pensez-vous sur {clean_topic} ? Dites-le en commentaire.",
+            ]
+            cta = "Dites-le en commentaire."
+            tags = [f"#{niche_key}", "#shorts", "#pourtoi"]
+        else:
+            title = clean_topic.title()
+            texts = [
+                f"Let's take a closer look at {clean_topic}.",
+                f"Everything about {clean_topic} starts with one clear moment.",
+                f"Once you see how {clean_topic} really works, the whole picture shifts.",
+                f"Small, steady steps turn {clean_topic} into something memorable.",
+                f"What's your take on {clean_topic}?",
+            ]
+            cta = f"What's your take on {clean_topic}?"
+            tags = [f"#{niche_key}", "#shorts"]
 
-        # High-impact visual prompts kept in English for peak image synthesis quality
-        scene_1_prompt = f"dramatic cinematic opening shot representing {clean_topic}, intense atmosphere, volumetric lighting, photorealistic 8k"
-        scene_2_prompt = f"chaotic scattered attempts and frustration around {clean_topic}, high contrast shadows, moody cinematic"
-        scene_3_prompt = f"glowing blueprint and precise mechanism representing the core fundamental of {clean_topic}, macro lens"
-        scene_4_prompt = f"disciplined figure executing daily practice of {clean_topic} in sleek modern environment, cinematic golden hour lighting"
-        scene_5_prompt = f"triumphant silhouette mastering {clean_topic} at sunrise overlooking vast landscape, cinematic masterpiece"
-
+        prompts = [
+            f"cinematic opening shot about {clean_topic}, vivid atmosphere, natural lighting, 8k vertical",
+            f"close-up storytelling moment showing {clean_topic} in action, expressive depth of field, 8k vertical",
+            f"clear visual reveal illustrating the heart of {clean_topic}, crisp composition, 8k vertical",
+            f"dynamic progression scene of {clean_topic} unfolding, warm cinematic light, 8k vertical",
+            f"memorable closing frame for {clean_topic}, clean composition, golden hour light, 8k vertical",
+        ]
         scenes = [
-            Scene(1, scene_1_text, scene_1_prompt, "punch_zoom_in"),
-            Scene(2, scene_2_text, scene_2_prompt, "dramatic_zoom_out"),
-            Scene(3, scene_3_text, scene_3_prompt, "pan_left"),
-            Scene(4, scene_4_text, scene_4_prompt, "whip_zoom"),
-            Scene(5, scene_5_text, scene_5_prompt, "pan_right")
+            Scene(i + 1, texts[i], prompts[i], SCENE_MOTIONS[i % len(SCENE_MOTIONS)])
+            for i in range(len(texts))
         ]
 
         return VideoScript(
             title=title,
             niche=niche_key,
-            target_duration=42,
-            hook=hook,
+            target_duration=35,
+            hook=texts[0],
             scenes=scenes,
             cta=cta,
-            tags=tags
+            tags=tags,
         )
 
 def get_template(niche: str, language: str = "en") -> Optional[VideoScript]:
@@ -723,6 +774,7 @@ def _llm_lookup(
     scene_count: Optional[int] = None,
     tone: str = "",
     for_stickman: bool = False,
+    model: Optional[str] = None,
 ) -> Optional[VideoScript]:
     """Ask a free local LLM (Ollama / OpenAI-compatible) for a fresh script.
     Returns None instantly when no LLM is reachable."""
@@ -736,18 +788,35 @@ def _llm_lookup(
             topic=topic,
             language=language,
             system_prompt=extra_prompt,
+            model=model or None,
         )
         return _script_from_data(data, topic)
     except Exception:
         return None
 
 
-def _direction_instructions(scene_count: Optional[int], tone: str, for_stickman: bool) -> str:
+def _direction_instructions(
+    scene_count: Optional[int],
+    tone: str,
+    for_stickman: bool,
+    dialogue_mode: bool = False,
+) -> str:
     notes = []
     if scene_count:
         notes.append(f"Write exactly {max(2, min(12, int(scene_count)))} scenes.")
     if tone and tone.strip():
         notes.append(f"Tone and creative direction: {tone.strip()}.")
+    if dialogue_mode:
+        notes.append(
+            "DIALOGUE MODE (Characters speak, NO narrator): Every scene's 'text' MUST be direct spoken dialogue "
+            "said aloud by an on-screen character (never third-person narration). Set 'speaker' to the speaking "
+            "character's name (e.g. 'Kid', 'Mom') and list every speaking character in 'cast'. Frame each scene's "
+            "'visual_prompt' so the speaking character is clearly visible on screen speaking with matching emotion and lip movement."
+        )
+    else:
+        notes.append(
+            "NARRATOR MODE: Write the spoken lines as a cohesive narrator telling the story (set 'speaker' to 'Narrator')."
+        )
     if for_stickman:
         from faceless_shorts import stickman
         actions = ", ".join(stickman.ACTIONS.keys())
@@ -776,21 +845,29 @@ def _script_from_data(data: Optional[Dict], topic: str) -> Optional[VideoScript]
                 motion=s.get("motion", "punch_zoom_in"),
                 stick=s.get("stick") if isinstance(s.get("stick"), dict) else None,
                 headline=s.get("headline") or None,
+                speaker=str(s.get("speaker")).strip() if s.get("speaker") else None,
             )
             for i, s in enumerate(data["scenes"])
             if s.get("text")
         ]
-        if len(scenes) < 2:
+        if len(scenes) < 1:
             return None
-        key = re.sub(r"[^\w\s]", "", topic).replace(" ", "_").lower()
+        key = re.sub(r"[^\w\s]", "", topic).replace(" ", "_").lower()[:60].strip("_") or "custom"
+        raw_cast = data.get("cast")
+        cast = {str(k): str(v) for k, v in raw_cast.items()} if isinstance(raw_cast, dict) else {}
+        if not cast:
+            speakers = [sc.speaker for sc in scenes if sc.speaker]
+            cast = {sp: "character voice" for sp in dict.fromkeys(speakers)} if speakers else {"Narrator": "main narrator"}
         return VideoScript(
-            title=data.get("title", f"The Truth About {topic.title()}"),
+            title=data.get("title", f"{topic.title()[:60]}"),
             niche=key,
             target_duration=int(data.get("target_duration", 45)),
             hook=data.get("hook", scenes[0].text),
             scenes=scenes,
             cta=data.get("cta", ""),
             tags=data.get("tags", [f"#{key}", "#shorts"]),
+            visual_style=str(data.get("visual_style") or ""),
+            cast=cast,
         )
     except Exception:
         return None
@@ -801,6 +878,8 @@ def _gemini_lookup(
     scene_count: Optional[int] = None,
     tone: str = "",
     for_stickman: bool = False,
+    model: Optional[str] = None,
+    dialogue_mode: bool = False,
 ) -> Optional[VideoScript]:
     """Ask Gemini (online) for a fresh script. None when there is no key or no usable script comes back."""
     from faceless_shorts.config import LANGUAGES, SCENE_MOTIONS
@@ -808,12 +887,43 @@ def _gemini_lookup(
 
     spoken = LANGUAGES.get(language, {}).get("name", language)
     prompt = (
-        f"Write the script for a short vertical video about: {topic}\n"
-        f"Write the title, the hook, every scene's text and the cta in {spoken}. Write every visual_prompt in English.\n"
+        f"Turn the following story / idea into a complete scene-by-scene short vertical video script:\n{topic}\n\n"
+        f"Write the title, the hook, every scene's text and the cta in {spoken}. Write every visual_prompt and visual_style in English.\n"
+        f"Stay faithful to the user's story — NEVER use generic clickbait openers like 'Nobody tells you the brutal truth' or '99% of people'.\n"
+        f"IMPORTANT for visual continuity: include a top-level 'visual_style' string describing the shared setting, lighting, color palette, and recurring character appearances so every scene connects into ONE cohesive reel, and make each scene's visual_prompt flow seamlessly from the previous scene.\n"
+        f"IMPORTANT for voices: include a top-level 'cast' object mapping each speaking role (e.g. 'Narrator' or character names like 'Kid', 'Mom', 'Grandpa') to a concise description that ALWAYS states their gender, age group (child/young/adult/older), and role/tone (e.g. 'warm adult female, caring mother' or 'curious child boy, energetic kid'), and set 'speaker' on every scene to the role speaking that line.\n"
         f"Give each scene a different motion from this list: {', '.join(SCENE_MOTIONS)}."
-        f"{_direction_instructions(scene_count, tone, for_stickman)}"
+        f"{_direction_instructions(scene_count, tone, for_stickman, dialogue_mode=dialogue_mode)}"
     )
-    return _script_from_data(GeminiClient().write_json(prompt, system=LLM_SYSTEM_PROMPT), topic)
+    return _script_from_data(GeminiClient().write_json(prompt, system=LLM_SYSTEM_PROMPT, model=model), topic)
+
+
+def revise_script(
+    script: VideoScript,
+    feedback: str,
+    language: str = "en",
+    script_engine: str = "auto",
+    script_model: Optional[str] = None,
+    for_stickman: bool = False,
+    dialogue_mode: bool = False,
+) -> Optional[VideoScript]:
+    """Revise an existing storyboard JSON using user feedback while preserving visual continuity and cast."""
+    from faceless_shorts.config import LANGUAGES, SCENE_MOTIONS
+    from faceless_shorts.integrations import GeminiClient
+
+    spoken = LANGUAGES.get(language, {}).get("name", language)
+    prompt = (
+        f"Here is the current storyboard JSON for a short vertical reel:\n"
+        f"{json.dumps(script.to_dict(), ensure_ascii=False, indent=2)}\n\n"
+        f"User feedback to apply:\n{feedback.strip()}\n\n"
+        f"Return the updated complete storyboard JSON in the exact same structure (title, niche, target_duration, hook, visual_style, cast, scenes, cta, tags). "
+        f"Keep spoken text in {spoken} and visual_prompt/visual_style in English. "
+        f"Preserve visual continuity across all scenes and keep 'speaker' on every scene. "
+        f"Motions must come from: {', '.join(SCENE_MOTIONS)}."
+        f"{_direction_instructions(None, '', for_stickman, dialogue_mode=dialogue_mode)}"
+    )
+    data = GeminiClient().write_json(prompt, system=LLM_SYSTEM_PROMPT, model=script_model)
+    return _script_from_data(data, script.title or script.niche)
 
 def create_or_get_script(
     niche_or_topic: str,
@@ -823,6 +933,8 @@ def create_or_get_script(
     scene_count: Optional[int] = None,
     tone: str = "",
     for_stickman: bool = False,
+    script_model: Optional[str] = None,
+    dialogue_mode: bool = False,
 ) -> VideoScript:
     """
     Unified resolver:
@@ -838,7 +950,13 @@ def create_or_get_script(
     # 0. Asked for by name, so it goes first; the steps below still give a script when Gemini does not.
     if script_engine == "gemini":
         gemini_script = _gemini_lookup(
-            niche_or_topic, lang, scene_count=scene_count, tone=tone, for_stickman=for_stickman
+            niche_or_topic,
+            lang,
+            scene_count=scene_count,
+            tone=tone,
+            for_stickman=for_stickman,
+            model=script_model,
+            dialogue_mode=dialogue_mode,
         )
         if gemini_script:
             return gemini_script
@@ -855,10 +973,23 @@ def create_or_get_script(
         if knowledge:
             return knowledge
 
-    # 3. Optional free LLM (returns instantly when unreachable)
+    # 3. Optional LLM: use Gemini automatically if a key is saved (text is free within limits), else local LLM
     if use_llm:
+        from faceless_shorts.integrations import GeminiClient
+        if script_engine != "gemini" and GeminiClient.key_source() is not None:
+            gemini_script = _gemini_lookup(
+                niche_or_topic,
+                lang,
+                scene_count=scene_count,
+                tone=tone,
+                for_stickman=for_stickman,
+                model=script_model,
+                dialogue_mode=dialogue_mode,
+            )
+            if gemini_script:
+                return gemini_script
         llm_script = _llm_lookup(
-            niche_or_topic, lang, scene_count=scene_count, tone=tone, for_stickman=for_stickman
+            niche_or_topic, lang, scene_count=scene_count, tone=tone, for_stickman=for_stickman, model=script_model
         )
         if llm_script:
             return llm_script

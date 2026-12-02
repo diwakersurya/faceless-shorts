@@ -1141,15 +1141,16 @@ class GeminiClient:
             print(f"    [!] Gemini ({model}) answered with nothing usable.")
         return parts, status
 
-    def write_json(self, prompt: str, system: str = "") -> Optional[Dict[str, Any]]:
+    def write_json(self, prompt: str, system: str = "", model: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Ask the text model for a JSON object. The fallback model is asked when the first one is busy."""
-        models = [self.model("text")]
+        primary = (model or "").strip() or self.model("text")
+        models = [primary]
         if GEMINI_MODELS["text"]["fallback"] not in models:
             models.append(str(GEMINI_MODELS["text"]["fallback"]))
-        for model in models:
-            if model != models[0]:
-                print(f"    → Asking {model} instead.")
-            parts, status = self._ask("text", model, prompt, system=system)
+        for candidate in models:
+            if candidate != models[0]:
+                print(f"    → Asking {candidate} instead.")
+            parts, status = self._ask("text", candidate, prompt, system=system)
             if parts:
                 return _extract_json("".join(str(part.get("text") or "") for part in parts if part.get("type") == "text"))
             if status != 503:
@@ -1415,6 +1416,17 @@ class LLMScriptWriter:
     def available(cls) -> bool:
         """True when Ollama answers, or LLM_BASE_URL + LLM_API_KEY are set."""
         return cls._backend() is not None
+
+    @classmethod
+    def list_ollama_models(cls) -> List[str]:
+        """Return installed local Ollama model names, or [] when Ollama is not running."""
+        try:
+            tags = _http_json(f"{cls._ollama_base()}/api/tags", timeout=HTTP_TIMEOUT)
+            if isinstance(tags, dict):
+                return [str(m.get("name")) for m in (tags.get("models") or []) if isinstance(m, dict) and m.get("name")]
+        except Exception:
+            pass
+        return []
 
     @staticmethod
     def _build_prompt(topic: str, language: str, system_prompt: str) -> str:

@@ -17,8 +17,8 @@ const base: RenderRequest = {
   music: "none",
   scriptEngine: "gemini",
   ttsEngine: "edge",
-  imageEngine: "pollinations",
-  videoEngine: "fastmetal",
+  imageEngine: "gemini",
+  videoEngine: "stickman",
   featuring: [],
   progressBar: true,
 };
@@ -35,7 +35,7 @@ test("output name is a safe, unique file name", () => {
 test("arguments keep a leading dash inside the value", () => {
   const args = buildArgs({ ...base, topic: "--offline tricks" }, "output/x.mp4");
   expect(args).toContain("--topic=--offline tricks");
-  expect(args).toContain("--video-engine=fastmetal");
+  expect(args).toContain("--video-engine=stickman");
   expect(args).toContain("--script-engine=gemini");
   expect(args).toContain("--tts-engine=edge");
   expect(args).not.toContain("--no-progress-bar");
@@ -59,19 +59,25 @@ test("a request needs a topic or a preset", () => {
 test("progress is read from the tool's own output", () => {
   const lines = [
     "│ Scenes: 5                                │",
-    "🚀 [1/5] Synthesizing continuous neural voiceover (christopher, language=en)...",
-    "🎨 [2/5] Producing visuals | style='hyperreal' | engine='pollinations'",
-    "    → Scene 2/5: Generating fastmetal video clip (3.83s, takes a few minutes)...",
+    "🚀 [1/5] Synthesizing multi-character voices (5 scenes)...",
+    "    → Scene 2/5: Synthesizing voice (Mom, aria)...",
+    "🎨 [2/5] Producing visuals | style='hyperreal' | engine='gemini'",
+    "    → Scene 2/5: Generating gemini video clip (3.83s, takes a few minutes)...",
     "✨ [2.5/5] Compositing VFX & Animation Suite (particles)...",
-    "    → Scene 4: Rendering motion (4.20s, pan_left)...",
+    "    → Scene 4/5: Rendering motion (4.20s, pan_left)...",
     "🎬 [5/5] Final assembly: Post-FX grade",
+    "    → Encoding final video: 50%",
   ];
   const seen = lines.map(((p) => (line: string) => (p = parseLine(line, p)))(START));
-  expect(seen[0]).toEqual({ stage: 0, scene: null, scenes: 5 });
-  expect(seen[3]).toEqual({ stage: 2, scene: 2, scenes: 5 });
-  expect(seen[4]!.stage).toBe(2);
-  expect(seen[5]).toEqual({ stage: 2, scene: 4, scenes: 5 });
-  expect(seen[6]!.stage).toBe(5);
+  expect(seen[0]).toMatchObject({ stage: 0, scene: null, scenes: 5 });
+  expect(seen[2]).toMatchObject({ stage: 1, scene: 2, scenes: 5, detail: "Voice 2/5 (Mom)…" });
+  expect(seen[2]!.percent).toBeGreaterThan(seen[1]!.percent);
+  expect(seen[4]).toMatchObject({ stage: 2, scene: 2, scenes: 5 });
+  expect(seen[5]!.stage).toBe(2);
+  expect(seen[6]).toMatchObject({ stage: 2, scene: 4, scenes: 5 });
+  expect(seen[7]!.stage).toBe(5);
+  expect(seen[8]!.percent).toBeGreaterThan(seen[7]!.percent);
+  expect(seen[8]!.detail).toContain("50%");
 });
 
 test("the failure reason is the Python exception, not ffmpeg's last words", () => {
@@ -116,6 +122,8 @@ test("custom storyboard, audio, caption, and fast re-assembly flags are passed c
     watermark: "@diwaker",
     hookTitle: "DON'T MISS THIS",
     reuseVisuals: true,
+    reuseVoiceover: true,
+    stage: "visuals",
     regenerateScenes: [2, 4],
   };
   expect(renderRequest.safeParse(custom).success).toBe(true);
@@ -141,6 +149,8 @@ test("custom storyboard, audio, caption, and fast re-assembly flags are passed c
       "--music-file=output/.uploads/song.mp3",
       "--voiceover=output/.uploads/voice.wav",
       "--project-dir=output/.projects/p",
+      "--stage=visuals",
+      "--reuse-voiceover",
       "--reuse-visuals",
       "--regenerate-scene=2",
       "--regenerate-scene=4",
