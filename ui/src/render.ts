@@ -59,6 +59,8 @@ export function buildArgs(req: RenderRequest, outputPath: string, extra: ExtraRe
     ...(req.stage && req.stage !== "all" ? [`--stage=${req.stage}`] : []),
     ...(req.reuseVoiceover ? ["--reuse-voiceover"] : []),
     ...(req.reuseVisuals ? ["--reuse-visuals"] : []),
+    ...(req.forceReuseVisuals ? ["--force-reuse-visuals"] : []),
+    ...(req.useVideoAudio ? ["--use-video-audio"] : []),
     ...(req.regenerateScenes?.length ? req.regenerateScenes.map((n) => `--regenerate-scene=${n}`) : []),
     `--script-engine=${req.scriptEngine}`,
     ...(req.scriptModel ? [`--script-model=${req.scriptModel}`] : []),

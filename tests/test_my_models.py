@@ -99,7 +99,7 @@ class TestLibrary(ModelsTestCase):
 class TestEngines(ModelsTestCase):
     def test_which_engines_use_the_photo(self):
         self.assertEqual(PHOTO_IMAGE_ENGINES, {"gemini"})
-        self.assertEqual(PHOTO_VIDEO_ENGINES, {"gemini", "stickman"})
+        self.assertEqual(PHOTO_VIDEO_ENGINES, {"gemini", "heygen", "stickman"})
 
     def test_mflux_switches_to_the_edit_command_for_references(self):
         client = MfluxClient("flux2-klein")
@@ -180,6 +180,55 @@ class TestEngines(ModelsTestCase):
         # The photo's orange (kept as JPEG, so within a step or two) shows where the plain heads would be paper-coloured.
         orange = lambda px: all(abs(a - b) <= 3 for a, b in zip(px, (200, 120, 40)))
         self.assertTrue(any(orange(frame.getpixel((x, y))) for x in range(0, frame.width, 9) for y in range(1250, 1450, 9)))
+
+
+class TestAiModels(ModelsTestCase):
+    def test_generate_and_refine_model_with_ai(self):
+        # Without a Gemini key, generate refuses cleanly and leaves no partial folder.
+        with self.assertRaises(ValueError) as no_key:
+            my_models.generate("Maya", "woman", "curious detective in a trench coat")
+        self.assertIn("Gemini", str(no_key.exception))
+        self.assertEqual(my_models.all_models(), [])
+
+        calls = []
+
+        def fake_gen(self_, prompt, output_path, portrait=True, refs=()):
+            calls.append((prompt, list(refs)))
+            color = (40, 140, 220) if not refs else (220, 80, 60)
+            Image.new("RGB", (600, 800), color).save(output_path)
+            return output_path
+
+        with mock.patch.object(GeminiClient, "available", staticmethod(lambda: True)), \
+                mock.patch.object(GeminiClient, "generate_image", fake_gen):
+            maya = my_models.generate(
+                "Detective Maya",
+                "woman",
+                "late 20s, wavy black hair, terracotta trench coat",
+                style="3D animated",
+                personality="sharp, dry humor",
+                default_voice="Kore",
+            )
+            self.assertEqual((maya.id, maya.source, maya.style, maya.default_voice), ("detective-maya", "ai", "3D animated", "Kore"))
+            self.assertEqual(calls[0][1], [])
+            self.assertIn("3D animated", calls[0][0])
+
+            # Scene fingerprint before refining
+            renderer = VideoRenderer(featuring=[maya])
+            sc = Scene(index=1, text="Look at this clue.", visual_prompt="Maya examines a notebook")
+            fp_before = renderer._scene_visual_fingerprint(sc, "noir", "none", [maya])
+
+            # Refine portrait using current photo as reference
+            updated = my_models.edit("detective-maya", edit_prompt="add round gold glasses")
+            self.assertEqual(calls[1][1], [maya.photo])
+            self.assertIn("add round gold glasses", calls[1][0])
+            fp_after = renderer._scene_visual_fingerprint(sc, "noir", "none", [updated])
+            self.assertNotEqual(fp_before, fp_after)
+
+        # Script brief includes identity, style, and personality for multipart storylines
+        brief = my_models.script_brief([updated])
+        self.assertIn("Detective Maya", brief)
+        self.assertIn("3D animated", brief)
+        self.assertIn("sharp, dry humor", brief)
 
 
 if __name__ == "__main__":

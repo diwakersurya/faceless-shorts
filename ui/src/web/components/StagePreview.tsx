@@ -16,6 +16,9 @@ const s = stylex.create({
     flexDirection: "column",
     alignItems: "center",
     gap: "var(--spacing-3)",
+    backgroundImage: "var(--studio-stage-glow)",
+    borderRadius: "var(--radius-element)",
+    paddingBlock: "var(--spacing-1)",
   },
   bezel: {
     position: "relative",
@@ -23,8 +26,8 @@ const s = stylex.create({
     maxWidth: 276,
     padding: 8,
     borderRadius: 32,
-    backgroundColor: "#141418",
-    boxShadow: "0 16px 36px rgba(0, 0, 0, 0.24), inset 0 0 0 1px rgba(255, 255, 255, 0.08)",
+    backgroundColor: "#141414",
+    boxShadow: "0 18px 36px rgba(0, 0, 0, 0.28), 0 4px 12px rgba(0, 0, 0, 0.16), inset 0 0 0 1px rgba(255, 255, 255, 0.1)",
   },
   notch: {
     position: "absolute",
@@ -44,7 +47,7 @@ const s = stylex.create({
     aspectRatio: "9 / 16",
     borderRadius: 24,
     overflow: "hidden",
-    background: "radial-gradient(circle at 30% 20%, #27223a 0%, #15141d 60%, #0d0d12 100%)",
+    background: "radial-gradient(circle at 30% 20%, #242424 0%, #141414 60%, #0b0b0b 100%)",
     display: "flex",
     flexDirection: "column",
     justifyContent: "space-between",
@@ -105,10 +108,14 @@ const s = stylex.create({
     fontWeight: 600,
     padding: "3px 10px",
     borderRadius: 99,
-    backgroundColor: "rgba(255, 255, 255, 0.12)",
+    backgroundColor: "rgba(244, 63, 94, 0.24)",
+    color: "#ffe4e6",
+    border: "1px solid rgba(251, 113, 133, 0.35)",
   },
   stickSpeakerPill: {
-    backgroundColor: "rgba(28, 28, 32, 0.1)",
+    backgroundColor: "var(--studio-crimson-soft)",
+    color: "var(--studio-crimson)",
+    border: "1px solid var(--studio-crimson-border)",
   },
   spokenBox: {
     fontSize: 13,
@@ -169,6 +176,9 @@ const s = stylex.create({
     padding: "4px 6px",
     borderRadius: "var(--radius-element)",
     backgroundColor: "var(--color-background-surface)",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "var(--color-border)",
   },
 });
 

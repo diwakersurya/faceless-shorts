@@ -3,6 +3,7 @@ import type { Progress } from "../render";
 import type {
   CreateStoryboardPayload,
   DraftScript,
+  EditModelPayload,
   ModelFields,
   RenderRequest,
   ReviseScriptRequest,
@@ -11,6 +12,7 @@ import type {
   UpdateStoryboardPayload,
 } from "../shared/schema";
 import type { SavedStoryboard } from "../storyboards";
+import type { WatcherStatus } from "../watcher";
 
 export type Choice = { value: string; label: string; description?: string | null; gender?: string; age?: string };
 export type ScriptModelChoice = Choice & { engine: string; model?: string; available: boolean };
@@ -40,7 +42,18 @@ export type Options = {
   imageEngines: Engine[];
   videoEngines: Engine[];
   gemini: { configured: boolean; source: string | null; ending: string | null; voices: Choice[]; defaultVoice: string };
-  myModels: { kinds: Choice[]; maxFeatured: number; maxName: number; maxDescription: number; describedByGemini: boolean };
+  heygen?: { configured: boolean; source: string | null; ending: string | null };
+  myModels: {
+    kinds: Choice[];
+    styles?: Choice[];
+    maxFeatured: number;
+    maxName: number;
+    maxDescription: number;
+    maxStyle?: number;
+    maxPersonality?: number;
+    describedByGemini: boolean;
+    canGenerateWithAi?: boolean;
+  };
   defaults: {
     language: string;
     voice: string;
@@ -70,16 +83,76 @@ export type Job = {
   error: string | null;
 };
 export type QueuedJob = { id: string; title: string; request: RenderRequest; queuedAt: number };
-export type MyModel = { id: string; name: string; kind: string; description: string; created: number };
+export type MyModel = {
+  id: string;
+  name: string;
+  kind: string;
+  description: string;
+  style?: string;
+  personality?: string;
+  defaultVoice?: string;
+  source?: string;
+  created: number;
+  updated?: number;
+};
 export type MyModels = { folder: string; models: MyModel[]; changed?: MyModel };
-export type Video = { name: string; size: number; createdAt: number; title: string | null; caption: string | null; tags: string[]; hasProject?: boolean };
+export type VideoConfig = {
+  videoEngine?: string;
+  imageEngine?: string;
+  ttsEngine?: string;
+  scriptEngine?: string;
+  scriptModel?: string;
+  language?: string;
+  voice?: string;
+  speechMode?: string;
+  useVideoAudio?: boolean;
+  artStyle?: string;
+  transition?: string;
+  quality?: string;
+  effects?: string;
+  music?: string;
+  subtitlesEnabled?: boolean;
+  subtitleStyle?: string;
+  featuring?: string[];
+  sceneCount?: number;
+};
+export type Video = {
+  name: string;
+  size: number;
+  createdAt: number;
+  title: string | null;
+  caption: string | null;
+  tags: string[];
+  hasProject?: boolean;
+  config?: VideoConfig | null;
+};
 export type SavedProject = { script: DraftScript; project_dir: string; projectName: string | null; settings: Record<string, unknown> };
 export type ProjectAssets = {
   projectName: string;
   voice: { durationSec: number; sceneDurations: number[]; url: string; updatedAt: number } | null;
   scenes: { index: number; imageUrl: string | null; clipUrl: string | null }[];
 };
-export type { SavedStoryboard };
+export type RenderPlanAction = "reuse" | "retime" | "reanimate" | "regenerate";
+export type RenderPlan = {
+  voice: { action: "reuse" | "regenerate"; reason: string };
+  scenes: {
+    index: number;
+    engine: string;
+    action: RenderPlanAction;
+    reason: string;
+    paid?: boolean;
+    hasExistingClip?: boolean;
+  }[];
+  summary: {
+    reuse: number;
+    retime: number;
+    reanimate: number;
+    regenerate: number;
+    paidRegenerate?: number;
+    existingClipsReplaced?: number;
+  };
+};
+export type { SavedStoryboard, WatcherStatus };
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch("/api" + path, init);
@@ -120,6 +193,7 @@ export const api = {
     return `/api/voice-preview?${qs.toString()}`;
   },
   job: () => call<{ job: Job | null; queue: QueuedJob[] }>("/job"),
+  renderPlan: (request: RenderRequest) => call<RenderPlan>("/plan", send("POST", request)),
   start: (request: RenderRequest) => call<{ job: Job; queue: QueuedJob[]; queued: boolean }>("/job", send("POST", request)),
   cancel: () => call<{ job: Job; queue: QueuedJob[] }>("/job", send("DELETE")),
   removeQueued: (id: string) => call<{ job: Job | null; queue: QueuedJob[] }>(`/queue/${encodeURIComponent(id)}`, send("DELETE")),
@@ -134,10 +208,20 @@ export const api = {
   addModel: (photo: File, fields: ModelFields) => {
     const form = new FormData();
     form.set("photo", photo);
-    for (const [name, value] of Object.entries(fields)) form.set(name, value);
+    for (const [name, value] of Object.entries(fields)) form.set(name, value ?? "");
     return call<MyModels>("/models", { method: "POST", body: form });
   },
-  editModel: (id: string, fields: ModelFields) => call<MyModels>(model(id), send("PATCH", fields)),
+  generateModel: (fields: ModelFields) => call<MyModels>("/models/generate", send("POST", fields)),
+  editModel: (id: string, fields: EditModelPayload) => call<MyModels>(model(id), send("PATCH", fields)),
+  replaceModelPhoto: (id: string, photo: File, fields: ModelFields) => {
+    const form = new FormData();
+    form.set("photo", photo);
+    for (const [name, value] of Object.entries(fields)) form.set(name, value ?? "");
+    return call<MyModels>(model(id), { method: "PATCH", body: form });
+  },
   deleteModel: (id: string) => call<MyModels>(model(id), send("DELETE")),
-  modelPhotoUrl: (m: MyModel) => `/api${model(m.id)}/photo?v=${m.created}`,
+  modelPhotoUrl: (m: MyModel) => `/api${model(m.id)}/photo?v=${m.updated || m.created}`,
+  watcherStatus: () => call<WatcherStatus>("/watcher"),
+  startWatcher: (storyboardId: string, folder?: string) => call<WatcherStatus>("/watcher/start", send("POST", { storyboardId, folder })),
+  stopWatcher: () => call<WatcherStatus>("/watcher/stop", send("POST")),
 };

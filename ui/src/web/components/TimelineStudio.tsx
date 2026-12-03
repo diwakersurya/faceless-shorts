@@ -1,3 +1,4 @@
+import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
@@ -13,27 +14,33 @@ import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import * as stylex from "@stylexjs/stylex";
-import { Check, CopyPlus, Film, ImageIcon, Mic, Save, Sparkles, Trash2, UserPlus, Wand2 } from "lucide-react";
+import { Check, CopyPlus, Film, ImageIcon, Mic, Pencil, Save, Sparkles, Trash2, UserPlus, Wand2 } from "lucide-react";
 import { useState } from "react";
+import { useNavigate, useParams, useSearchParams } from "react-router";
 import { type DraftScript, type RenderRequest, type SceneDraft, renderRequest } from "../../shared/schema";
-import type { Choice, Engine, Options, SavedProject, SavedStoryboard } from "../api";
+import type { Choice, Engine, MyModel, Options, SavedProject, SavedStoryboard } from "../api";
 import {
   useCreateStoryboard,
   useDeleteStoryboard,
   useDraftScript,
   useMyModels,
   useProjectAssets,
+  useRenderPlan,
   useReviseScript,
   useStartRender,
   useStoryboards,
   useUpdateStoryboard,
 } from "../queries";
 import { toast } from "../toast";
+import { parseStoryboardParam, parseStudioStep, studioPath } from "../route";
 import { autoCastVoices } from "../voiceCast";
+import { ManualGeminiStudio } from "./ManualGeminiStudio";
+import { RenderPlanPanel } from "./RenderPlanPanel";
 import { SceneInspector } from "./SceneInspector";
 import { StagePreview } from "./StagePreview";
 import { StylePreview } from "./StylePreview";
 import { TimelineStrip } from "./TimelineStrip";
+import { type CarryForwardOptions, VariantDialog } from "./VariantDialog";
 import { VoicePreviewButton } from "./VoicePreviewButton";
 
 const STORE = "faceless-shorts-ui.studio";
@@ -46,6 +53,19 @@ const s = stylex.create({
     gap: "var(--spacing-4)",
     alignItems: "start",
   },
+  stepDot: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  dotVermilion: { backgroundColor: "var(--studio-vermilion-soft)", color: "var(--studio-vermilion)" },
+  dotSky: { backgroundColor: "var(--studio-sky-soft)", color: "var(--studio-sky)" },
+  dotEmerald: { backgroundColor: "var(--studio-emerald-soft)", color: "var(--studio-emerald)" },
+  dotAmber: { backgroundColor: "var(--studio-amber-soft)", color: "var(--studio-amber)" },
 });
 
 const SCENE_COUNTS = [
@@ -87,7 +107,7 @@ function getSpeakers(script: DraftScript): string[] {
 
 const engineChoices = (list: Engine[]) => list.map((e) => ({ value: e.value, label: e.label, description: e.description ?? undefined, disabled: !e.available }));
 
-function initialForm(options: Options, loaded?: SavedProject | null): RenderRequest {
+function initialForm(options: Options, loaded?: SavedProject | null, initialModel?: MyModel | null): RenderRequest {
   let last: Partial<Record<keyof RenderRequest, unknown>> = {};
   if (loaded) {
     last = { ...(loaded.settings as Record<string, unknown>), source: "custom", script: loaded.script, projectName: loaded.projectName, reuseVisuals: true };
@@ -148,7 +168,11 @@ function initialForm(options: Options, loaded?: SavedProject | null): RenderRequ
     ttsEngine,
     imageEngine: usable(last.imageEngine, options.imageEngines, d.imageEngine),
     videoEngine: usable(last.videoEngine, options.videoEngines, d.videoEngine),
-    featuring: Array.isArray(last.featuring) ? last.featuring.filter((id): id is string => typeof id === "string") : [],
+    featuring: initialModel
+      ? [initialModel.id]
+      : Array.isArray(last.featuring)
+        ? last.featuring.filter((id): id is string => typeof id === "string")
+        : [],
     progressBar: false,
   };
 }
@@ -157,12 +181,13 @@ type Props = {
   options: Options;
   busy: boolean;
   loadedProject?: SavedProject | null;
+  initialModel?: MyModel | null;
   onClearProject?: () => void;
   onSettings: () => void;
   onModels: () => void;
 };
 
-function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
+function Studio({ options, busy, loadedProject, initialModel, onClearProject, onSettings, onModels }: Props) {
   const start = useStartRender();
   const draft = useDraftScript();
   const revise = useReviseScript();
@@ -173,14 +198,31 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
   const savedStoryboards = storyboardsQuery.data?.storyboards ?? [];
   const knownModels = useMyModels().data?.models ?? [];
 
-  const [form, setForm] = useState<RenderRequest>(() => initialForm(options, loadedProject));
-  const [step, setStep] = useState<Step>(() => (loadedProject ? "storyboard" : "story"));
+  const { step: rawStep } = useParams();
+  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const routeStoryboardId = parseStoryboardParam(searchParams.get("storyboard"));
+  const [form, setForm] = useState<RenderRequest>(() => initialForm(options, loadedProject, initialModel));
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [activeStoryboard, setActiveStoryboard] = useState<SavedStoryboard | null>(null);
+  const [lastSyncedRouteSbId, setLastSyncedRouteSbId] = useState<string | null>(null);
+  const step: Step = parseStudioStep(rawStep);
+  const setStep = (next: Step, sbId?: string | null) => {
+    navigate(studioPath(next, sbId !== undefined ? sbId : (activeStoryboard?.id ?? routeStoryboardId)));
+  };
   const [variantLabel, setVariantLabel] = useState("");
   const [storyBrief, setStoryBrief] = useState("");
   const [sceneCount, setSceneCount] = useState("auto");
   const [feedback, setFeedback] = useState("");
+  const [forceReuseVisuals, setForceReuseVisuals] = useState(false);
+  const [confirmDeleteSb, setConfirmDeleteSb] = useState(false);
+  const [variantModal, setVariantModal] = useState<"create" | "rename" | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    stage: "visuals" | "all";
+    opts: { reuseVoiceover?: boolean; reuseVisuals?: boolean; forceReuseVisuals?: boolean; regenerateScenes?: number[] };
+    title: string;
+    description: string;
+  } | null>(null);
   const [modelKey, setModelKey] = useState(() => {
     const models = options.scriptModels ?? [];
     const firstGemini = models.find((m) => m.engine === "gemini" && m.available);
@@ -275,8 +317,59 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
     forCast: Record<string, string> | undefined = script.cast,
     forVoices = voices,
     preserveCurrent = true,
-  ): Record<string, string> =>
-    autoCastVoices(forSpeakers, forCast, forVoices, form.voice, preserveCurrent ? form.voiceMap : undefined);
+  ): Record<string, string> => {
+    const base = autoCastVoices(forSpeakers, forCast, forVoices, form.voice, preserveCurrent ? form.voiceMap : undefined);
+    const validVoiceIds = new Set(forVoices.map((v) => v.value));
+    for (const sp of forSpeakers) {
+      if (preserveCurrent && form.voiceMap?.[sp]) continue;
+      const matched = knownModels.find(
+        (m) => chosenModels.includes(m.id) && m.defaultVoice && m.name.toLowerCase() === sp.trim().toLowerCase(),
+      );
+      if (matched?.defaultVoice && validVoiceIds.has(matched.defaultVoice)) {
+        base[sp] = matched.defaultVoice;
+      }
+    }
+    return base;
+  };
+
+  // Restore saved storyboard from ?storyboard=<id> ONLY when the URL itself points to a storyboard
+  // different from both the last synced URL param and the currently active storyboard.
+  if (routeStoryboardId !== lastSyncedRouteSbId && !loadedProject && savedStoryboards.length > 0) {
+    setLastSyncedRouteSbId(routeStoryboardId);
+    if (routeStoryboardId && routeStoryboardId !== activeStoryboard?.id) {
+      const picked = savedStoryboards.find((sb) => sb.id === routeStoryboardId);
+      if (picked) {
+        setActiveStoryboard(picked);
+        setVariantLabel(picked.variantLabel);
+        setStoryBrief(picked.storyBrief);
+        setSelectedIdx(0);
+        updateForm({
+          script: picked.script,
+          voiceMap: buildVoiceMap(getSpeakers(picked.script)),
+          language: picked.language || form.language,
+          projectName: `sb-${picked.id.slice(0, 12)}`,
+        });
+      }
+    }
+  }
+
+  // Live-sync clips attached externally by the Watch-Folder Auto-Importer or Connector API.
+  const latestActiveSb = activeStoryboard ? savedStoryboards.find((sb) => sb.id === activeStoryboard.id) : null;
+  if (latestActiveSb && latestActiveSb.updatedAt !== activeStoryboard?.updatedAt) {
+    setActiveStoryboard(latestActiveSb);
+    const hasMediaChange = latestActiveSb.script.scenes.some(
+      (sc, i) => (sc.media_path ?? null) !== (script.scenes[i]?.media_path ?? null),
+    );
+    if (hasMediaChange && latestActiveSb.script.scenes.length === script.scenes.length) {
+      updateScript((prev) => ({
+        ...prev,
+        scenes: prev.scenes.map((sc, i) => ({
+          ...sc,
+          media_path: latestActiveSb.script.scenes[i]?.media_path ?? sc.media_path,
+        })),
+      }));
+    }
+  }
 
   const persistStoryboard = async (asVariant: boolean, nextScript: DraftScript = script) => {
     if (!nextScript.title.trim() || !nextScript.scenes.every((sc) => sc.text.trim())) {
@@ -308,12 +401,94 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
       });
       setActiveStoryboard(res.storyboard);
       setVariantLabel(res.storyboard.variantLabel);
+      onClearProject?.();
       updateForm({ projectName: `sb-${res.storyboard.id.slice(0, 12)}` });
+      navigate(studioPath(step, res.storyboard.id), { replace: true });
       toast.ok(asVariant ? `Saved variant (${res.storyboard.variantLabel}) — existing visuals carried over` : "Storyboard saved");
       return res.storyboard;
     } catch {
       return null;
     }
+  };
+
+  const handleCreateVariant = async (data: { name: string; variantLabel: string; carryForward: CarryForwardOptions }) => {
+    if (!script.scenes.every((sc) => sc.text.trim())) {
+      toast.bad("Add spoken dialogue for every scene before creating a variant.");
+      return;
+    }
+    const { engine, model } = resolvedModel();
+    const nextScript: DraftScript = {
+      ...script,
+      title: data.name,
+      scenes: data.carryForward.visuals
+        ? script.scenes
+        : script.scenes.map((sc) => ({ ...sc, media_path: null })),
+    };
+    try {
+      const res = await createSb.mutateAsync({
+        name: data.name,
+        parentId: activeStoryboard?.parentId ?? activeStoryboard?.id ?? null,
+        sourceProject: projectName,
+        variantLabel: data.variantLabel,
+        storyBrief,
+        language: form.language,
+        scriptEngine: engine,
+        scriptModel: model,
+        carryForward: data.carryForward,
+        script: nextScript,
+      });
+      setActiveStoryboard(res.storyboard);
+      setVariantLabel(res.storyboard.variantLabel);
+      onClearProject?.();
+      updateForm({
+        script: nextScript,
+        projectName: `sb-${res.storyboard.id.slice(0, 12)}`,
+        ...(!data.carryForward.subtitles
+          ? {
+              subtitlesEnabled: false,
+              subtitleStyle: options.defaults.subtitleStyle,
+              subtitlePosition: "auto",
+              wordsPerScreen: null,
+            }
+          : {}),
+      });
+      navigate(studioPath(step, res.storyboard.id), { replace: true });
+      setVariantModal(null);
+      const carried = [
+        data.carryForward.visuals && "visuals",
+        data.carryForward.audio && "audio",
+        data.carryForward.subtitles && "subtitles",
+      ].filter(Boolean);
+      toast.ok(
+        carried.length > 0
+          ? `Created variant "${res.storyboard.variantLabel}" (carried over: ${carried.join(", ")})`
+          : `Created fresh variant "${res.storyboard.variantLabel}"`,
+      );
+    } catch {}
+  };
+
+  const handleRenameVariant = async (data: { name: string; variantLabel: string }) => {
+    if (!activeStoryboard) return;
+    const nextScript: DraftScript = { ...script, title: data.name };
+    try {
+      const res = await updateSb.mutateAsync({
+        id: activeStoryboard.id,
+        payload: {
+          name: data.name,
+          variantLabel: data.variantLabel,
+          script: nextScript,
+        },
+      });
+      setActiveStoryboard(res.storyboard);
+      setVariantLabel(res.storyboard.variantLabel);
+      updateForm({ script: nextScript });
+      setVariantModal(null);
+      toast.ok(
+        res.storyboard.variantLabel
+          ? `Renamed to "${res.storyboard.name} — ${res.storyboard.variantLabel}"`
+          : `Renamed to "${res.storyboard.name}"`,
+      );
+    } catch {}
   };
 
   const handleGenerateStoryboard = async () => {
@@ -334,21 +509,41 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
         tone: "",
         stickman: form.videoEngine === "stickman",
         dialogue: form.speechMode === "dialogue",
+        featuring: chosenModels,
       });
       const generated = { ...res.script, scenes: reindex(res.script.scenes) };
-      const saved = await createSb
-        .mutateAsync({
-          name: generated.title,
-          storyBrief: storyBrief.trim(),
-          language: form.language,
-          scriptEngine: engine,
-          scriptModel: model,
-          script: generated,
-        })
-        .then((r) => r.storyboard)
-        .catch(() => null);
+      // If the user is already inside a variant, update that variant in place rather than spawning an orphan storyboard.
+      const saved =
+        activeStoryboard && activeStoryboard.variantLabel
+          ? await updateSb
+              .mutateAsync({
+                id: activeStoryboard.id,
+                payload: {
+                  name: generated.title,
+                  variantLabel: activeStoryboard.variantLabel,
+                  storyBrief: storyBrief.trim(),
+                  language: form.language,
+                  scriptEngine: engine,
+                  scriptModel: model,
+                  script: generated,
+                },
+              })
+              .then((r) => r.storyboard)
+              .catch(() => activeStoryboard)
+          : await createSb
+              .mutateAsync({
+                name: generated.title,
+                storyBrief: storyBrief.trim(),
+                language: form.language,
+                scriptEngine: engine,
+                scriptModel: model,
+                script: generated,
+              })
+              .then((r) => r.storyboard)
+              .catch(() => null);
       setActiveStoryboard(saved);
       setVariantLabel(saved?.variantLabel ?? "");
+      onClearProject?.();
       setSelectedIdx(0);
       const nextSpeakers = getSpeakers(generated);
       const nextVoiceMap = buildVoiceMap(nextSpeakers, generated.cast, voices, false);
@@ -362,7 +557,7 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
         reuseVoiceover: false,
         reuseVisuals: false,
       });
-      setStep("storyboard");
+      setStep("storyboard", saved?.id ?? null);
       toast.ok(`Created ${generated.scenes.length} connected scenes`);
     } catch {}
   };
@@ -379,6 +574,7 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
         scriptModel: model,
         stickman: form.videoEngine === "stickman",
         dialogue: form.speechMode === "dialogue",
+        featuring: chosenModels,
       });
       const revised = { ...res.script, scenes: reindex(res.script.scenes) };
       const revSpeakers = getSpeakers(revised);
@@ -396,43 +592,135 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
     try {
       const res = await revise.mutateAsync({
         script,
-        feedback: `Translate ONLY the spoken dialogue (title, hook, every scene's text, and cta) naturally into ${langLabel}. Keep every scene's visual_prompt, visual_style, motion, stick, speaker names, cast keys, and scene count EXACTLY identical so all existing visuals are reused without regeneration.`,
+        feedback: `Translate ONLY the spoken dialogue (title, hook, every scene's text, and cta) naturally into ${langLabel}. Keep the exact same number of scenes (${script.scenes.length}) in the exact same order. Do not alter visual_prompt, visual_style, speaker, or cast keys.`,
         language: form.language,
         scriptEngine: engine,
         scriptModel: model,
         stickman: form.videoEngine === "stickman",
         dialogue: form.speechMode === "dialogue",
+        featuring: chosenModels,
       });
-      const translated = { ...res.script, scenes: reindex(res.script.scenes) };
+      // Lock all visual fields verbatim from the original script so existing scene videos/images are guaranteed to be reused.
+      const mergedScenes = script.scenes.map((orig, i) => {
+        const tr = res.script.scenes[i];
+        return {
+          ...orig,
+          text: tr?.text?.trim() ? tr.text : orig.text,
+          headline: tr?.headline ?? orig.headline,
+        };
+      });
+      const translated: DraftScript = {
+        ...script,
+        title: res.script.title?.trim() ? res.script.title : script.title,
+        hook: res.script.hook ?? script.hook,
+        cta: res.script.cta ?? script.cta,
+        tags: res.script.tags?.length ? res.script.tags : script.tags,
+        scenes: reindex(mergedScenes),
+      };
       const nextSpeakers = getSpeakers(translated);
       const nextMap = buildVoiceMap(nextSpeakers, translated.cast, voices, false);
       updateForm({ script: translated, voice: nextMap[nextSpeakers[0] ?? ""] || form.voice, voiceMap: nextMap });
       if (activeStoryboard) await persistStoryboard(false, translated);
-      toast.ok(`Translated dialogue to ${langLabel} — existing visuals kept`);
+      toast.ok(`Translated dialogue to ${langLabel} — existing scene videos preserved`);
     } catch {}
   };
 
-  const runStage = (stage: "voice" | "visuals" | "all", opts?: { reuseVoiceover?: boolean; reuseVisuals?: boolean; regenerateScenes?: number[] }) => {
-    const vMap = buildVoiceMap(speakers);
-    const candidate: RenderRequest = {
-      ...form,
-      source: "custom",
-      script,
-      projectName,
-      featuring: chosenModels,
-      voiceMap: vMap,
-      speechMode: form.speechMode === "dialogue" || speakers.length > 1 ? "dialogue" : "narrator",
-      stage,
-      reuseVoiceover: opts?.reuseVoiceover ?? false,
-      reuseVisuals: opts?.reuseVisuals ?? false,
-      regenerateScenes: opts?.regenerateScenes ?? [],
-    };
+  const hasNamedSpeaker = speakers.some((sp) => sp.trim().toLowerCase() !== "narrator");
+  const isDialogueMode = form.speechMode === "dialogue" || speakers.length > 1 || hasNamedSpeaker;
+
+  const buildCandidateRequest = (
+    stage: "voice" | "visuals" | "all",
+    opts?: { reuseVoiceover?: boolean; reuseVisuals?: boolean; forceReuseVisuals?: boolean; regenerateScenes?: number[] },
+  ): RenderRequest => ({
+    ...form,
+    source: "custom",
+    script,
+    projectName,
+    featuring: chosenModels,
+    voiceMap: buildVoiceMap(speakers),
+    speechMode: isDialogueMode ? "dialogue" : "narrator",
+    stage,
+    reuseVoiceover: opts?.reuseVoiceover ?? false,
+    reuseVisuals: opts?.reuseVisuals ?? false,
+    forceReuseVisuals: opts?.forceReuseVisuals ?? false,
+    regenerateScenes: opts?.regenerateScenes ?? [],
+  });
+
+  const planEnabled = hasScript && (step === "videos" || step === "export");
+  const planCandidate = planEnabled
+    ? (() => {
+        const parsed = renderRequest.safeParse(
+          buildCandidateRequest(step === "videos" ? "visuals" : "all", {
+            reuseVoiceover: hasVoice,
+            reuseVisuals: readyVisualCount > 0,
+            forceReuseVisuals,
+          }),
+        );
+        return parsed.success ? parsed.data : null;
+      })()
+    : null;
+  const planQuery = useRenderPlan(planCandidate, planEnabled);
+  const plan = planQuery.data ?? null;
+  const planChecking = planEnabled && planQuery.isFetching && !plan;
+  const planPaidRegenerate = plan?.summary.paidRegenerate ?? 0;
+  const planExistingReplaced = plan?.summary.existingClipsReplaced ?? 0;
+  const planAllVisualsReused = plan !== null && plan.summary.regenerate === 0;
+  const planVoiceReused = plan !== null && plan.voice.action === "reuse";
+  const planLocalAdjust = plan ? plan.summary.retime + plan.summary.reanimate : 0;
+  const isManualMode = form.videoEngine === "manual";
+  const manualMissingCount = isManualMode
+    ? script.scenes.filter((sc, idx) => {
+        const hasExisting = assets?.scenes.some((a) => a.index === idx + 1 && (a.clipUrl || a.imageUrl));
+        return !sc.media_path && !hasExisting;
+      }).length
+    : 0;
+
+  const runStage = (
+    stage: "voice" | "visuals" | "all",
+    opts?: { reuseVoiceover?: boolean; reuseVisuals?: boolean; forceReuseVisuals?: boolean; regenerateScenes?: number[] },
+  ) => {
+    const candidate = buildCandidateRequest(stage, opts);
     const check = renderRequest.safeParse(candidate);
     if (!check.success) {
       toast.bad(check.error.issues[0]?.message || "Add spoken text to every scene first.");
       return;
     }
     start.mutate(check.data);
+  };
+
+  /** Guard paid AI regenerations that replace existing clips on disk behind an explicit confirmation dialog. */
+  const requestRun = (
+    stage: "visuals" | "all",
+    opts: { reuseVoiceover?: boolean; reuseVisuals?: boolean; forceReuseVisuals?: boolean; regenerateScenes?: number[] },
+  ) => {
+    const isRegenAll = opts.reuseVisuals === false && readyVisualCount > 0;
+    const usesPaidEngine = form.videoEngine === "gemini" || form.videoEngine === "heygen" || form.imageEngine === "gemini";
+
+    if (isRegenAll && usesPaidEngine) {
+      setPendingConfirm({
+        stage,
+        opts,
+        title: `Regenerate all ${script.scenes.length} scenes with paid AI?`,
+        description: `This will discard ${readyVisualCount} existing clip${readyVisualCount === 1 ? "" : "s"} on disk and call paid AI (${form.videoEngine !== "none" ? form.videoEngine : form.imageEngine}) to generate all ${script.scenes.length} scenes from scratch.`,
+      });
+      return;
+    }
+
+    if (!opts.forceReuseVisuals && plan && planPaidRegenerate > 0 && planExistingReplaced > 0) {
+      const affected = plan.scenes
+        .filter((sc) => sc.action === "regenerate" && sc.paid)
+        .map((sc) => `Scene ${sc.index}: ${sc.reason}`)
+        .join(" • ");
+      setPendingConfirm({
+        stage,
+        opts,
+        title: `Regenerate ${planPaidRegenerate} scene${planPaidRegenerate === 1 ? "" : "s"} with paid AI?`,
+        description: `${planExistingReplaced} existing clip${planExistingReplaced === 1 ? "" : "s"} on disk will be replaced by Gemini (${affected}). To keep your existing clips at $0, click Cancel and turn on "Keep existing clips ($0, re-time locally)" above.`,
+      });
+      return;
+    }
+
+    runStage(stage, opts);
   };
 
   const selectedSubStyle = options.subtitleStyles.find((st) => st.value === form.subtitleStyle);
@@ -459,6 +747,7 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
                   if (!id) {
                     setActiveStoryboard(null);
                     setVariantLabel("");
+                    navigate(studioPath(step, null));
                     return;
                   }
                   const picked = savedStoryboards.find((sb) => sb.id === id);
@@ -466,14 +755,15 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
                     setActiveStoryboard(picked);
                     setVariantLabel(picked.variantLabel);
                     setStoryBrief(picked.storyBrief);
+                    onClearProject?.();
                     setSelectedIdx(0);
-                    setStep("storyboard");
                     updateForm({
                       script: picked.script,
                       voiceMap: buildVoiceMap(getSpeakers(picked.script)),
                       language: picked.language || form.language,
                       projectName: `sb-${picked.id.slice(0, 12)}`,
                     });
+                    setStep("storyboard", picked.id);
                   }
                 }}
               />
@@ -481,19 +771,18 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
 
             <HStack gap={2} wrap="wrap" align="center">
               <Button label="Save" size="sm" variant="secondary" icon={<Save size={14} />} isDisabled={!hasScript} isLoading={createSb.isPending || updateSb.isPending} onClick={() => persistStoryboard(false)} />
-              <Button label="New variant" size="sm" variant="secondary" icon={<CopyPlus size={14} />} isDisabled={!hasScript} isLoading={createSb.isPending} onClick={() => persistStoryboard(true)} />
+              <Button label="New variant" size="sm" variant="secondary" icon={<CopyPlus size={14} />} isDisabled={!hasScript} isLoading={createSb.isPending} onClick={() => setVariantModal("create")} />
               {activeStoryboard && (
+                <Button label="Rename" size="sm" variant="secondary" icon={<Pencil size={14} />} isLoading={updateSb.isPending} onClick={() => setVariantModal("rename")} />
+              )}
+              {(activeStoryboard || hasScript) && (
                 <Button
-                  label="Delete"
+                  label={activeStoryboard ? "Delete storyboard" : "Clear draft"}
                   size="sm"
-                  variant="ghost"
+                  variant="secondary"
                   icon={<Trash2 size={14} />}
                   isLoading={deleteSb.isPending}
-                  onClick={async () => {
-                    await deleteSb.mutateAsync(activeStoryboard.id);
-                    setActiveStoryboard(null);
-                    setVariantLabel("");
-                  }}
+                  onClick={() => setConfirmDeleteSb(true)}
                 />
               )}
             </HStack>
@@ -526,12 +815,17 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
           {/* STEP 1: BRIEF STORY INPUT */}
           {step === "story" && (
             <VStack gap={4}>
-              <VStack gap={1}>
-                <Text weight="medium">Describe the reel you want to create</Text>
-                <Text size="sm" color="secondary">
-                  Write a 4–5 line story or idea. The AI will break it into connected scenes, identify the speaking characters, and create a shared visual style.
-                </Text>
-              </VStack>
+              <HStack gap={2} align="center">
+                <span {...stylex.props(s.stepDot, s.dotVermilion)}>
+                  <Sparkles size={15} />
+                </span>
+                <VStack gap={0}>
+                  <Text weight="medium">Describe the reel you want to create</Text>
+                  <Text size="sm" color="secondary">
+                    Write a 4–5 line story or idea. The AI will break it into connected scenes, identify the speaking characters, and create a shared visual style.
+                  </Text>
+                </VStack>
+              </HStack>
               <TextArea
                 label="Your story"
                 value={storyBrief}
@@ -548,6 +842,31 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
                 <SegmentedControlItem value="narrator" label="Narrator tells the story" />
                 <SegmentedControlItem value="dialogue" label="Characters speak directly" />
               </SegmentedControl>
+              <HStack gap={2} align="end" wrap="wrap">
+                <div style={{ flex: 1, minWidth: 240 }}>
+                  {knownModels.length > 0 ? (
+                    <MultiSelector
+                      label="Cast / Character models (for consistent & multipart reels)"
+                      isOptional
+                      options={knownModels.map((m) => ({
+                        value: m.id,
+                        label: m.name,
+                        disabled: fullModels && !chosenModels.includes(m.id),
+                      }))}
+                      value={chosenModels}
+                      onChange={(featuring) => updateForm({ featuring })}
+                      placeholder="Optional — pick reusable AI or photo models"
+                      triggerDisplay="badges"
+                      hasClear
+                    />
+                  ) : (
+                    <Text size="sm" color="secondary">
+                      Want the same character across multipart reels? Create an AI model in Models Studio first.
+                    </Text>
+                  )}
+                </div>
+                <Button label={knownModels.length > 0 ? "Edit Models" : "Create AI Model"} icon={<UserPlus size={14} />} size="sm" variant="secondary" onClick={onModels} />
+              </HStack>
               <Grid columns={3} gap={3}>
                 <Selector
                   label="Language"
@@ -633,6 +952,8 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
                   defaultVideoEngine={form.videoEngine}
                   hasGeneratedVisual={Boolean(currentAsset?.clipUrl || currentAsset?.imageUrl)}
                   busy={busy || start.isPending}
+                  knownModels={knownModels}
+                  reelFeaturing={chosenModels}
                   onChange={(patch) => updateScene(safeIdx, patch)}
                   onRegenerateNow={() => runStage("visuals", { reuseVoiceover: hasVoice, reuseVisuals: true, regenerateScenes: [safeIdx + 1] })}
                 />
@@ -648,12 +969,17 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
           {step === "voices" && (
             <VStack gap={4}>
               <HStack justify="between" align="center" wrap="wrap" gap={2}>
-                <VStack gap={1}>
-                  <Text weight="medium">Voices for your scenes</Text>
-                  <Text size="sm" color="secondary">
-                    Voices are auto-cast by character gender, age, and role. Preview or adjust any voice before generating.
-                  </Text>
-                </VStack>
+                <HStack gap={2} align="center">
+                  <span {...stylex.props(s.stepDot, s.dotSky)}>
+                    <Mic size={15} />
+                  </span>
+                  <VStack gap={0}>
+                    <Text weight="medium">Voices for your scenes</Text>
+                    <Text size="sm" color="secondary">
+                      Voices are auto-cast by character gender, age, and role. Preview or adjust any voice before generating.
+                    </Text>
+                  </VStack>
+                </HStack>
                 <HStack gap={2}>
                   <Button
                     label={`Translate dialogue to ${language?.label ?? form.language}`}
@@ -677,81 +1003,112 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
                 </HStack>
               </HStack>
 
-              <Grid columns={2} gap={3}>
-                <Selector
-                  label="Voice provider"
-                  options={engineChoices(options.ttsEngines)}
-                  value={form.ttsEngine}
-                  onChange={(value) => {
-                    if (!value) return;
-                    const nextVoices = value === "gemini" ? options.gemini.voices : options.voices.filter((v) => language?.voices.includes(v.value));
-                    const nextDefault = value === "gemini" ? options.gemini.defaultVoice : (language?.defaultVoice ?? options.defaults.voice);
-                    const nextMap = autoCastVoices(speakers, script.cast, nextVoices, nextDefault);
-                    updateForm({ ttsEngine: value, voice: nextMap[speakers[0] ?? ""] || nextDefault, voiceMap: nextMap });
-                  }}
-                />
-                <Selector
-                  label="Language"
-                  options={options.languages}
-                  value={form.language}
-                  onChange={(value) => {
-                    const next = options.languages.find((l) => l.value === value);
-                    if (!next) return;
-                    const nextVoices = form.ttsEngine === "gemini" ? options.gemini.voices : options.voices.filter((v) => next.voices.includes(v.value));
-                    const nextDefault = form.ttsEngine === "gemini" ? form.voice : next.defaultVoice;
-                    const nextMap = autoCastVoices(speakers, script.cast, nextVoices, nextDefault);
-                    updateForm({ language: next.value, voice: nextMap[speakers[0] ?? ""] || nextDefault, voiceMap: nextMap });
-                  }}
-                />
-              </Grid>
+              <Switch
+                label="Use video model's built-in audio (skip separate TTS — for Gemini Veo / HeyGen)"
+                value={Boolean(form.useVideoAudio)}
+                onChange={(useVideoAudio) => updateForm({ useVideoAudio })}
+                labelPosition="start"
+                labelSpacing="spread"
+                width="100%"
+              />
 
-              <VStack gap={2}>
-                {speakers.map((speaker, idx) => {
-                  const chosen = buildVoiceMap(speakers)[speaker] || form.voice;
-                  const roleHint = script.cast?.[speaker];
-                  return (
-                    <HStack key={speaker} gap={2} align="end">
-                      <div style={{ flex: 1 }}>
-                        <Selector
-                          label={roleHint ? `${speaker} (${roleHint})` : speaker}
-                          options={voices}
-                          value={chosen}
-                          onChange={(val) => {
-                            if (!val) return;
-                            const nextMap = { ...buildVoiceMap(speakers), [speaker]: val };
-                            updateForm({ voiceMap: nextMap, ...(idx === 0 ? { voice: val } : {}) });
-                          }}
-                        />
-                      </div>
-                      <VoicePreviewButton engine={form.ttsEngine} voice={chosen} language={form.language} />
-                    </HStack>
-                  );
-                })}
-              </VStack>
-
-              {assets?.voice?.url && (
+              {form.useVideoAudio ? (
                 <Card padding={3}>
-                  <VStack gap={2}>
+                  <VStack gap={1}>
                     <HStack justify="between" align="center">
                       <Text size="sm" weight="medium">
-                        Generated voice track ({assets.voice.durationSec.toFixed(1)}s)
+                        Using native audio from your scene video clips
                       </Text>
-                      <Badge label="Ready" variant="success" />
+                      <Badge label="TTS skipped" variant="success" />
                     </HStack>
-                    <audio key={assets.voice.url} src={assets.voice.url} controls style={{ width: "100%", height: 34 }} />
+                    <Text size="sm" color="secondary">
+                      Each scene&apos;s spoken dialogue will be included in the video prompt, and the audio inside your generated/uploaded clips will be preserved and synced automatically.
+                    </Text>
                   </VStack>
                 </Card>
+              ) : (
+                <>
+                  <Grid columns={2} gap={3}>
+                    <Selector
+                      label="Voice provider"
+                      options={engineChoices(options.ttsEngines)}
+                      value={form.ttsEngine}
+                      onChange={(value) => {
+                        if (!value) return;
+                        const nextVoices = value === "gemini" ? options.gemini.voices : options.voices.filter((v) => language?.voices.includes(v.value));
+                        const nextDefault = value === "gemini" ? options.gemini.defaultVoice : (language?.defaultVoice ?? options.defaults.voice);
+                        const nextMap = autoCastVoices(speakers, script.cast, nextVoices, nextDefault);
+                        updateForm({ ttsEngine: value, voice: nextMap[speakers[0] ?? ""] || nextDefault, voiceMap: nextMap });
+                      }}
+                    />
+                    <Selector
+                      label="Language"
+                      options={options.languages}
+                      value={form.language}
+                      onChange={(value) => {
+                        const next = options.languages.find((l) => l.value === value);
+                        if (!next) return;
+                        const nextVoices = form.ttsEngine === "gemini" ? options.gemini.voices : options.voices.filter((v) => next.voices.includes(v.value));
+                        const nextDefault = form.ttsEngine === "gemini" ? form.voice : next.defaultVoice;
+                        const nextMap = autoCastVoices(speakers, script.cast, nextVoices, nextDefault);
+                        updateForm({ language: next.value, voice: nextMap[speakers[0] ?? ""] || nextDefault, voiceMap: nextMap });
+                      }}
+                    />
+                  </Grid>
+
+                  <VStack gap={2}>
+                    {speakers.map((speaker, idx) => {
+                      const chosen = buildVoiceMap(speakers)[speaker] || form.voice;
+                      const roleHint = script.cast?.[speaker];
+                      return (
+                        <HStack key={speaker} gap={2} align="end">
+                          <div style={{ flex: 1 }}>
+                            <Selector
+                              label={roleHint ? `${speaker} (${roleHint})` : speaker}
+                              options={voices}
+                              value={chosen}
+                              onChange={(val) => {
+                                if (!val) return;
+                                const nextMap = { ...buildVoiceMap(speakers), [speaker]: val };
+                                updateForm({ voiceMap: nextMap, ...(idx === 0 ? { voice: val } : {}) });
+                              }}
+                            />
+                          </div>
+                          <VoicePreviewButton engine={form.ttsEngine} voice={chosen} language={form.language} />
+                        </HStack>
+                      );
+                    })}
+                  </VStack>
+
+                  {assets?.voice?.url && (
+                    <Card padding={3}>
+                      <VStack gap={2}>
+                        <HStack justify="between" align="center">
+                          <Text size="sm" weight="medium">
+                            Generated voice track ({assets.voice.durationSec.toFixed(1)}s)
+                          </Text>
+                          <Badge label="Ready" variant="success" />
+                        </HStack>
+                        <audio key={assets.voice.url} src={assets.voice.url} controls style={{ width: "100%", height: 34 }} />
+                      </VStack>
+                    </Card>
+                  )}
+                </>
               )}
 
               <HStack justify="between" wrap="wrap" gap={2}>
-                <Button
-                  label={hasVoice ? "Regenerate Voices" : "Generate Voices"}
-                  variant={hasVoice ? "secondary" : "primary"}
-                  icon={hasVoice ? <Check size={15} /> : <Mic size={15} />}
-                  isDisabled={!hasScript || busy || start.isPending}
-                  onClick={() => runStage("voice")}
-                />
-                <Button label="Next: Scene Videos →" variant={hasVoice ? "primary" : "secondary"} isDisabled={!hasScript} onClick={() => setStep("videos")} />
+                {!form.useVideoAudio ? (
+                  <Button
+                    label={hasVoice ? "Regenerate Voices" : "Generate Voices"}
+                    variant={hasVoice ? "secondary" : "primary"}
+                    icon={hasVoice ? <Check size={15} /> : <Mic size={15} />}
+                    isDisabled={!hasScript || busy || start.isPending}
+                    onClick={() => runStage("voice")}
+                  />
+                ) : (
+                  <span />
+                )}
+                <Button label="Next: Scene Videos →" variant={hasVoice || form.useVideoAudio ? "primary" : "secondary"} isDisabled={!hasScript} onClick={() => setStep("videos")} />
               </HStack>
             </VStack>
           )}
@@ -759,12 +1116,17 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
           {/* STEP 4: CONNECTED SCENE VIDEOS */}
           {step === "videos" && (
             <VStack gap={4}>
-              <VStack gap={1}>
-                <Text weight="medium">Connected scene visuals &amp; videos</Text>
-                <Text size="sm" color="secondary">
-                  The shared visual style below is carried into every scene so all clips look connected and flow into one cohesive reel.
-                </Text>
-              </VStack>
+              <HStack gap={2} align="center">
+                <span {...stylex.props(s.stepDot, s.dotEmerald)}>
+                  <ImageIcon size={15} />
+                </span>
+                <VStack gap={0}>
+                  <Text weight="medium">Connected scene visuals &amp; videos</Text>
+                  <Text size="sm" color="secondary">
+                    The shared visual style below is carried into every scene so all clips look connected and flow into one cohesive reel.
+                  </Text>
+                </VStack>
+              </HStack>
 
               <TextArea
                 label="Visual style guide"
@@ -774,10 +1136,43 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
                 rows={2}
               />
 
-              <Grid columns={2} gap={3}>
+              <Grid columns={isManualMode ? 1 : 2} gap={3}>
                 <Selector label="Scene animation style" options={engineChoices(options.videoEngines)} value={form.videoEngine} onChange={(v) => v && updateForm({ videoEngine: v })} />
-                <Selector label="Image generator" options={engineChoices(options.imageEngines)} value={form.imageEngine} onChange={(v) => v && updateForm({ imageEngine: v })} />
+                {!isManualMode && (
+                  <Selector label="Image generator" options={engineChoices(options.imageEngines)} value={form.imageEngine} onChange={(v) => v && updateForm({ imageEngine: v })} />
+                )}
               </Grid>
+
+              {form.videoEngine !== "none" && form.videoEngine !== "stickman" && (
+                <Switch
+                  label="Use video model's built-in audio (skip separate TTS & include spoken dialogue in video prompts)"
+                  value={Boolean(form.useVideoAudio)}
+                  onChange={(useVideoAudio) => updateForm({ useVideoAudio })}
+                  labelPosition="start"
+                  labelSpacing="spread"
+                  width="100%"
+                />
+              )}
+
+              {isManualMode && (
+                <ManualGeminiStudio
+                  script={script}
+                  storyboardId={activeStoryboard?.id ?? null}
+                  selectedIdx={safeIdx}
+                  assets={assets}
+                  knownModels={knownModels}
+                  reelFeaturing={chosenModels}
+                  isDialogue={isDialogueMode}
+                  useVideoAudio={Boolean(form.useVideoAudio)}
+                  onEnsureSaved={async () => {
+                    if (activeStoryboard?.id) return activeStoryboard.id;
+                    const saved = await persistStoryboard(false);
+                    return saved?.id ?? null;
+                  }}
+                  onSelectScene={setSelectedIdx}
+                  onUpdateScene={updateScene}
+                />
+              )}
 
               {knownModels.length > 0 ? (
                 <MultiSelector
@@ -809,35 +1204,67 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
                   hasGeneratedVisual={Boolean(currentAsset?.clipUrl || currentAsset?.imageUrl)}
                   busy={busy || start.isPending}
                   showVisualControls
+                  knownModels={knownModels}
+                  reelFeaturing={chosenModels}
                   onChange={(patch) => updateScene(safeIdx, patch)}
                   onRegenerateNow={() => runStage("visuals", { reuseVoiceover: hasVoice, reuseVisuals: true, regenerateScenes: [safeIdx + 1] })}
                 />
               )}
 
+              <RenderPlanPanel
+                plan={plan}
+                isPending={planQuery.isPending}
+                error={planQuery.error}
+                enabled={hasScript && step === "videos"}
+                forceReuseVisuals={forceReuseVisuals}
+                onToggleForceReuse={setForceReuseVisuals}
+                onSelectScene={setSelectedIdx}
+              />
+
               <HStack justify="between" wrap="wrap" gap={2}>
                 <HStack gap={2} wrap="wrap">
                   <Button
                     label={
-                      readyVisualCount > 0
-                        ? `Update Changed / Missing (${readyVisualCount}/${script.scenes.length} ready)`
-                        : `Generate All Scene Videos (0/${script.scenes.length})`
+                      manualMissingCount > 0
+                        ? `Attach ${manualMissingCount} Missing Clip${manualMissingCount === 1 ? "" : "s"} First`
+                        : planChecking
+                          ? "Checking reuse…"
+                          : plan
+                            ? planAllVisualsReused && planLocalAdjust === 0
+                              ? `All ${script.scenes.length} Scenes Up to Date`
+                              : planAllVisualsReused
+                                ? isManualMode
+                                  ? `Fit ${planLocalAdjust} Uploaded Clip${planLocalAdjust === 1 ? "" : "s"} Locally ($0)`
+                                  : `Re-time ${planLocalAdjust} Scene${planLocalAdjust === 1 ? "" : "s"} Locally ($0)`
+                                : planPaidRegenerate > 0
+                                  ? `Generate ${plan.summary.regenerate} Scene${plan.summary.regenerate === 1 ? "" : "s"} (${planPaidRegenerate} Paid AI)`
+                                  : `Generate ${plan.summary.regenerate} Scene${plan.summary.regenerate === 1 ? "" : "s"}`
+                            : readyVisualCount > 0
+                              ? `Update Changed / Missing (${readyVisualCount}/${script.scenes.length} on disk)`
+                              : `Generate All Scene Videos (0/${script.scenes.length})`
                     }
-                    variant={allVisualsReady ? "secondary" : "primary"}
-                    icon={allVisualsReady ? <Check size={15} /> : <ImageIcon size={15} />}
-                    isDisabled={!hasScript || busy || start.isPending}
-                    onClick={() => runStage("visuals", { reuseVoiceover: hasVoice, reuseVisuals: readyVisualCount > 0 })}
+                    variant={planAllVisualsReused && planLocalAdjust === 0 ? "secondary" : "primary"}
+                    icon={planAllVisualsReused && planLocalAdjust === 0 ? <Check size={15} /> : <ImageIcon size={15} />}
+                    isDisabled={!hasScript || busy || start.isPending || planChecking || manualMissingCount > 0}
+                    onClick={() =>
+                      requestRun("visuals", {
+                        reuseVoiceover: hasVoice,
+                        reuseVisuals: readyVisualCount > 0,
+                        forceReuseVisuals,
+                      })
+                    }
                   />
-                  {readyVisualCount > 0 && (
+                  {readyVisualCount > 0 && !isManualMode && (
                     <Button
                       label="Regenerate All"
                       variant="ghost"
                       size="sm"
                       isDisabled={!hasScript || busy || start.isPending}
-                      onClick={() => runStage("visuals", { reuseVoiceover: hasVoice, reuseVisuals: false })}
+                      onClick={() => requestRun("visuals", { reuseVoiceover: hasVoice, reuseVisuals: false })}
                     />
                   )}
                 </HStack>
-                <Button label="Next: Subtitles & Export →" variant={allVisualsReady ? "primary" : "secondary"} isDisabled={!hasScript} onClick={() => setStep("export")} />
+                <Button label="Next: Subtitles & Export →" variant={planAllVisualsReused ? "primary" : "secondary"} isDisabled={!hasScript} onClick={() => setStep("export")} />
               </HStack>
             </VStack>
           )}
@@ -845,12 +1272,17 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
           {/* STEP 5: OPTIONAL SUBTITLES & FINAL EXPORT */}
           {step === "export" && (
             <VStack gap={4}>
-              <VStack gap={1}>
-                <Text weight="medium">Subtitles &amp; Final Reel Export</Text>
-                <Text size="sm" color="secondary">
-                  Choose whether to burn subtitles into the reel, then assemble the final video from your reviewed voices and scene clips.
-                </Text>
-              </VStack>
+              <HStack gap={2} align="center">
+                <span {...stylex.props(s.stepDot, s.dotAmber)}>
+                  <Film size={15} />
+                </span>
+                <VStack gap={0}>
+                  <Text weight="medium">Subtitles &amp; Final Reel Export</Text>
+                  <Text size="sm" color="secondary">
+                    Choose whether to burn subtitles into the reel, then assemble the final video from your reviewed voices and scene clips.
+                  </Text>
+                </VStack>
+              </HStack>
 
               <Switch
                 label="Add subtitles to the reel"
@@ -881,19 +1313,88 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
                 <Selector label="Quality" options={options.qualities} value={form.quality} onChange={(v) => v && updateForm({ quality: v })} />
               </Grid>
 
+              <RenderPlanPanel
+                plan={plan}
+                isPending={planQuery.isPending}
+                error={planQuery.error}
+                enabled={hasScript && step === "export"}
+                forceReuseVisuals={forceReuseVisuals}
+                onToggleForceReuse={setForceReuseVisuals}
+                onSelectScene={(idx) => {
+                  setSelectedIdx(idx);
+                  setStep("videos");
+                }}
+              />
+
               <HStack justify="between" align="center" wrap="wrap" gap={2}>
-                <HStack gap={2}>
-                  <Badge label={hasVoice ? "Voices ready" : "Voices will generate"} variant={hasVoice ? "success" : "neutral"} />
-                  <Badge label={allVisualsReady ? "All scenes ready" : `${readyVisualCount}/${script.scenes.length} scenes ready`} variant={allVisualsReady ? "success" : "neutral"} />
+                <HStack gap={2} wrap="wrap">
+                  <Badge
+                    label={
+                      form.useVideoAudio
+                        ? "Using video clip audio"
+                        : plan
+                          ? planVoiceReused
+                            ? "Voice reused"
+                            : "Voice will regenerate"
+                          : hasVoice
+                            ? "Voice on disk"
+                            : "Voice will generate"
+                    }
+                    variant={form.useVideoAudio ? "success" : plan ? (planVoiceReused ? "success" : "warning") : "neutral"}
+                  />
+                  <Badge
+                    label={
+                      planChecking
+                        ? "Checking scenes…"
+                        : plan
+                          ? planAllVisualsReused
+                            ? planLocalAdjust > 0
+                              ? "All scenes reused (local re-time, $0)"
+                              : "All scenes reused ($0)"
+                            : planPaidRegenerate > 0
+                              ? `${plan.summary.regenerate} scene${plan.summary.regenerate === 1 ? "" : "s"} will regenerate (${planPaidRegenerate} paid AI)`
+                              : `${plan.summary.regenerate} scene${plan.summary.regenerate === 1 ? "" : "s"} will regenerate`
+                          : `${readyVisualCount}/${script.scenes.length} clips on disk`
+                    }
+                    variant={
+                      plan
+                        ? planAllVisualsReused
+                          ? "success"
+                          : planPaidRegenerate > 0
+                            ? "error"
+                            : "warning"
+                        : "neutral"
+                    }
+                  />
                 </HStack>
                 <HStack gap={2}>
                   <Button
-                    label={hasVoice && allVisualsReady ? "Export Final Reel (~5s)" : "Generate & Export Reel"}
+                    label={
+                      manualMissingCount > 0
+                        ? `Attach ${manualMissingCount} Missing Clip${manualMissingCount === 1 ? "" : "s"} in Step 4`
+                        : planChecking
+                          ? "Checking reuse…"
+                          : plan
+                            ? planAllVisualsReused && planVoiceReused
+                              ? "Export Final Reel (~5s, $0)"
+                              : planAllVisualsReused
+                                ? "Generate Voice & Export ($0 visuals)"
+                                : planPaidRegenerate > 0
+                                  ? `Generate ${planPaidRegenerate} Paid AI Scene${planPaidRegenerate === 1 ? "" : "s"} & Export`
+                                  : `Generate ${plan.summary.regenerate} Scene${plan.summary.regenerate === 1 ? "" : "s"} & Export`
+                            : "Export Reel"
+                    }
                     variant="primary"
-                    icon={hasVoice && allVisualsReady ? <Film size={16} /> : <Sparkles size={16} />}
-                    isDisabled={!hasScript || busy || start.isPending}
+                    icon={planAllVisualsReused ? <Film size={16} /> : <Sparkles size={16} />}
+                    isDisabled={!hasScript || busy || start.isPending || planChecking || manualMissingCount > 0}
                     isLoading={start.isPending}
-                    onClick={() => runStage("all", { reuseVoiceover: hasVoice, reuseVisuals: readyVisualCount > 0 })}
+                    onClick={() =>
+                      requestRun("all", {
+                        reuseVoiceover: hasVoice,
+                        reuseVisuals: readyVisualCount > 0,
+                        forceReuseVisuals,
+                      })
+                    }
                   />
                 </HStack>
               </HStack>
@@ -920,6 +1421,76 @@ function Studio({ options, busy, loadedProject, onSettings, onModels }: Props) {
         onAdd={addScene}
         onOpenReelSettings={() => setStep("voices")}
       />
+
+      <AlertDialog
+        isOpen={pendingConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingConfirm(null);
+        }}
+        title={pendingConfirm?.title ?? "Regenerate scenes with paid AI?"}
+        description={pendingConfirm?.description ?? ""}
+        cancelLabel="Cancel"
+        actionLabel="Regenerate with AI"
+        isActionLoading={start.isPending}
+        onAction={() => {
+          if (!pendingConfirm) return;
+          const { stage, opts } = pendingConfirm;
+          setPendingConfirm(null);
+          runStage(stage, opts);
+        }}
+      />
+
+      <AlertDialog
+        isOpen={confirmDeleteSb}
+        onOpenChange={setConfirmDeleteSb}
+        title={activeStoryboard ? `Delete "${activeStoryboard.name}"?` : "Clear current draft?"}
+        description={
+          activeStoryboard
+            ? "This permanently deletes the saved storyboard and its intermediate project files (voices and scene clips). Any already-exported MP4 videos in your Library stay intact."
+            : "This resets the current unsaved scenes and story brief back to a blank draft."
+        }
+        cancelLabel="Cancel"
+        actionLabel={activeStoryboard ? "Delete storyboard" : "Clear draft"}
+        isActionLoading={deleteSb.isPending}
+        onAction={async () => {
+          if (activeStoryboard) {
+            await deleteSb.mutateAsync(activeStoryboard.id);
+          }
+          setConfirmDeleteSb(false);
+          setActiveStoryboard(null);
+          setVariantLabel("");
+          setStoryBrief("");
+          setFeedback("");
+          onClearProject?.();
+          setSelectedIdx(0);
+          updateForm({ script: STARTER_SCRIPT, projectName: null, voiceMap: {} });
+          setStep("story", null);
+        }}
+      />
+
+      {variantModal === "create" && (
+        <VariantDialog
+          mode="create"
+          initialName={script.title}
+          initialVariantLabel={variantLabel}
+          hasVisuals={readyVisualCount > 0}
+          hasAudio={hasVoice}
+          busy={createSb.isPending}
+          onClose={() => setVariantModal(null)}
+          onSubmit={handleCreateVariant}
+        />
+      )}
+
+      {variantModal === "rename" && activeStoryboard && (
+        <VariantDialog
+          mode="rename"
+          initialName={activeStoryboard.name}
+          initialVariantLabel={variantLabel}
+          busy={updateSb.isPending}
+          onClose={() => setVariantModal(null)}
+          onSubmit={handleRenameVariant}
+        />
+      )}
     </VStack>
   );
 }

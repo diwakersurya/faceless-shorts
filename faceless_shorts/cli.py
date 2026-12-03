@@ -280,33 +280,42 @@ def list_presets():
     console.print(table)
 
 def run_generate(args):
-    print_banner()
+    import contextlib
+
+    plan_only = bool(getattr(args, "plan_json", False))
+    if not plan_only:
+        print_banner()
 
     script: VideoScript = None
     lang = (args.language or DEFAULT_LANGUAGE).lower()
 
-    if args.script_json and os.path.exists(args.script_json):
-        console.print(f"[cyan]Loading script from JSON file: {args.script_json}[/cyan]")
-        with open(args.script_json, "r") as f:
-            data = json.load(f)
-        script = VideoScript.from_dict(data)
-    elif args.niche:
-        console.print(f"[cyan]Resolving niche: '{args.niche}' (language={lang})...[/cyan]")
-        script = create_or_get_script(args.niche, language=lang)
-    elif args.topic:
-        console.print(f"[cyan]Dynamically building script for custom topic: '{args.topic}' (language={lang})...[/cyan]")
-        script = create_or_get_script(
-            args.topic,
-            language=lang,
-            script_engine=args.script_engine,
-            scene_count=getattr(args, "scenes", None),
-            tone=getattr(args, "tone", "") or "",
-            for_stickman=(args.video_engine == "stickman"),
-            script_model=getattr(args, "script_model", None),
-        )
-    else:
-        console.print(f"[cyan]No topic/niche specified. Defaulting to 'dark_psychology' (language={lang})...[/cyan]")
-        script = create_or_get_script("dark_psychology", language=lang)
+    with (contextlib.redirect_stdout(sys.stderr) if plan_only else contextlib.nullcontext()):
+        if args.script_json and os.path.exists(args.script_json):
+            if not plan_only:
+                console.print(f"[cyan]Loading script from JSON file: {args.script_json}[/cyan]")
+            with open(args.script_json, "r") as f:
+                data = json.load(f)
+            script = VideoScript.from_dict(data)
+        elif args.niche:
+            if not plan_only:
+                console.print(f"[cyan]Resolving niche: '{args.niche}' (language={lang})...[/cyan]")
+            script = create_or_get_script(args.niche, language=lang)
+        elif args.topic:
+            if not plan_only:
+                console.print(f"[cyan]Dynamically building script for custom topic: '{args.topic}' (language={lang})...[/cyan]")
+            script = create_or_get_script(
+                args.topic,
+                language=lang,
+                script_engine=args.script_engine,
+                scene_count=getattr(args, "scenes", None),
+                tone=getattr(args, "tone", "") or "",
+                for_stickman=(args.video_engine == "stickman"),
+                script_model=getattr(args, "script_model", None),
+            )
+        else:
+            if not plan_only:
+                console.print(f"[cyan]No topic/niche specified. Defaulting to 'dark_psychology' (language={lang})...[/cyan]")
+            script = create_or_get_script("dark_psychology", language=lang)
 
     # Resolve voice if user left it as default 'christopher' but specified another language
     chosen_voice = args.voice
@@ -335,28 +344,29 @@ def run_generate(args):
     profile = QUALITY_PROFILES.get(args.quality, QUALITY_PROFILES[DEFAULT_QUALITY])
     effects_display = args.effects if args.effects not in (None, "none", "nofx", "") else "none"
 
-    console.print(Panel(
-        f"[bold white]Title:[/bold white] {script.title}\n"
-        f"[bold white]Language:[/bold white] [cyan]{LANGUAGES.get(lang, {}).get('name', lang)} ({lang})[/cyan]\n"
-        f"[bold white]Niche:[/bold white] {script.niche}\n"
-        f"[bold white]Scenes:[/bold white] {len(script.scenes)}\n"
-        f"[bold white]Opening Hook:[/bold white] [yellow]\"{script.hook}\"[/yellow]\n"
-        f"[bold white]Voice:[/bold white] {chosen_voice} ({TTS_ENGINES.get(args.tts_engine, args.tts_engine)})\n"
-        f"[bold white]Scene Transition:[/bold white] [yellow]{trans_name}[/yellow]\n"
-        f"[bold white]Retention Progress Bar:[/bold white] [cyan]{progress_bar_state}[/cyan]\n"
-        f"[bold white]Subtitle Style:[/bold white] {args.style}\n"
-        f"[bold white]Art & Editing Style:[/bold white] [magenta]{args.art_style}[/magenta]\n"
-        f"[bold white]Post-FX Grade:[/bold white] [magenta]{effects_display}[/magenta]\n"
-        f"[bold white]VFX & Animations:[/bold white] [yellow]{args.vfx or 'none'}[/yellow]\n"
-        f"[bold white]Quality:[/bold white] [green]{args.quality} ({profile['width']}x{profile['height']} @ {args.fps or profile['fps']}fps, crf {profile['crf']})[/green]\n"
-        f"[bold white]Script Writer:[/bold white] {'Ready-made script' if not args.topic or args.niche or args.script_json else SCRIPT_ENGINES.get(args.script_engine, args.script_engine)}\n"
-        f"[bold white]Image Engine:[/bold white] {'Procedural (offline)' if args.offline else IMAGE_ENGINES.get(args.engine, args.engine)}\n"
-        f"[bold white]Scene Video:[/bold white] {VIDEO_ENGINES.get(args.video_engine, args.video_engine)}\n"
-        f"[bold white]Featuring:[/bold white] {', '.join(f'{m.name} ({m.kind})' for m in featuring) or 'none of your models'}\n"
-        f"[bold white]Audio:[/bold white] {'Clean Studio Voice (Zero Background Sound)' if (not args.music or args.music == 'none') else f'{args.music} (Ducked, -14 LUFS)'}",
-        title="🎬 Production Brief",
-        border_style="green"
-    ))
+    if not getattr(args, "plan_json", False):
+        console.print(Panel(
+            f"[bold white]Title:[/bold white] {script.title}\n"
+            f"[bold white]Language:[/bold white] [cyan]{LANGUAGES.get(lang, {}).get('name', lang)} ({lang})[/cyan]\n"
+            f"[bold white]Niche:[/bold white] {script.niche}\n"
+            f"[bold white]Scenes:[/bold white] {len(script.scenes)}\n"
+            f"[bold white]Opening Hook:[/bold white] [yellow]\"{script.hook}\"[/yellow]\n"
+            f"[bold white]Voice:[/bold white] {chosen_voice} ({TTS_ENGINES.get(args.tts_engine, args.tts_engine)})\n"
+            f"[bold white]Scene Transition:[/bold white] [yellow]{trans_name}[/yellow]\n"
+            f"[bold white]Retention Progress Bar:[/bold white] [cyan]{progress_bar_state}[/cyan]\n"
+            f"[bold white]Subtitle Style:[/bold white] {args.style}\n"
+            f"[bold white]Art & Editing Style:[/bold white] [magenta]{args.art_style}[/magenta]\n"
+            f"[bold white]Post-FX Grade:[/bold white] [magenta]{effects_display}[/magenta]\n"
+            f"[bold white]VFX & Animations:[/bold white] [yellow]{args.vfx or 'none'}[/yellow]\n"
+            f"[bold white]Quality:[/bold white] [green]{args.quality} ({profile['width']}x{profile['height']} @ {args.fps or profile['fps']}fps, crf {profile['crf']})[/green]\n"
+            f"[bold white]Script Writer:[/bold white] {'Ready-made script' if not args.topic or args.niche or args.script_json else SCRIPT_ENGINES.get(args.script_engine, args.script_engine)}\n"
+            f"[bold white]Image Engine:[/bold white] {'Procedural (offline)' if args.offline else IMAGE_ENGINES.get(args.engine, args.engine)}\n"
+            f"[bold white]Scene Video:[/bold white] {VIDEO_ENGINES.get(args.video_engine, args.video_engine)}\n"
+            f"[bold white]Featuring:[/bold white] {', '.join(f'{m.name} ({m.kind})' for m in featuring) or 'none of your models'}\n"
+            f"[bold white]Audio:[/bold white] {'Clean Studio Voice (Zero Background Sound)' if (not args.music or args.music == 'none') else f'{args.music} (Ducked, -14 LUFS)'}",
+            title="🎬 Production Brief",
+            border_style="green"
+        ))
 
     # Initialize renderer with transitions, VFX, post-FX, quality, engine, audio and language
     output_path = args.output or f"output/{script.niche}_{lang}_short.mp4"
@@ -399,7 +409,20 @@ def run_generate(args):
         speech_mode=getattr(args, "speech_mode", "narrator") or "narrator",
         other_voice=getattr(args, "other_voice", None) or None,
         voice_map=parsed_voice_map,
+        use_video_audio=bool(getattr(args, "use_video_audio", False)),
     )
+
+    if plan_only:
+        with contextlib.redirect_stdout(sys.stderr):
+            plan = renderer.plan_render(
+                script=script,
+                reuse_voiceover=bool(getattr(args, "reuse_voiceover", False)),
+                reuse_visuals=bool(getattr(args, "reuse_visuals", False)),
+                regenerate_scenes=set(getattr(args, "regenerate_scene", None) or []),
+                force_reuse_visuals=bool(getattr(args, "force_reuse_visuals", False)),
+            )
+        print(json.dumps(plan, ensure_ascii=False))
+        return
 
     stage = getattr(args, "stage", "all") or "all"
     stop_after = stage if stage in ("voice", "visuals") else None
@@ -414,6 +437,7 @@ def run_generate(args):
         regenerate_scenes=set(getattr(args, "regenerate_scene", None) or []),
         reuse_voiceover=bool(getattr(args, "reuse_voiceover", False)),
         stop_after=stop_after,
+        force_reuse_visuals=bool(getattr(args, "force_reuse_visuals", False)),
     )
 
     if stop_after:
@@ -444,10 +468,15 @@ def run_generate(args):
             "music": args.music,
             "speechRate": args.rate,
             "scriptEngine": args.script_engine,
+            "scriptModel": getattr(args, "script_model", "") or "",
             "ttsEngine": args.tts_engine,
             "imageEngine": "procedural" if args.offline else args.engine,
             "videoEngine": args.video_engine,
+            "speechMode": getattr(args, "speech_mode", "narrator") or "narrator",
+            "useVideoAudio": bool(getattr(args, "use_video_audio", False)),
+            "voiceMap": parsed_voice_map,
             "featuring": [m.id for m in featuring],
+            "sceneCount": len(script.scenes),
             "progressBar": not args.no_progress_bar,
             "subtitlesEnabled": not getattr(args, "no_subtitles", False),
             "subtitlePosition": getattr(args, "subtitle_position", "auto") or "auto",
@@ -487,6 +516,7 @@ def run_script(args):
     import contextlib
 
     lang = (args.language or DEFAULT_LANGUAGE).lower()
+    featuring = my_models.resolve((getattr(args, "featuring", "") or "").split(",")) if getattr(args, "featuring", "") else []
     quiet = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
     with quiet:
         if args.niche:
@@ -501,6 +531,7 @@ def run_script(args):
                 for_stickman=args.stickman,
                 script_model=getattr(args, "script_model", None),
                 dialogue_mode=bool(getattr(args, "dialogue", False)),
+                models=featuring,
             )
         else:
             script = create_or_get_script("dark_psychology", language=lang)
@@ -516,6 +547,7 @@ def run_revise(args):
 
     with open(args.script_json, "r", encoding="utf-8") as f:
         current = VideoScript.from_dict(json.load(f))
+    featuring = my_models.resolve((getattr(args, "featuring", "") or "").split(",")) if getattr(args, "featuring", "") else []
     quiet = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()
     with quiet:
         updated = revise_script(
@@ -526,6 +558,7 @@ def run_revise(args):
             script_model=getattr(args, "script_model", None),
             for_stickman=args.stickman,
             dialogue_mode=bool(getattr(args, "dialogue", False)),
+            models=featuring,
         )
     if updated is None:
         print("Could not revise the storyboard. Make sure your Gemini API key is configured.", file=sys.stderr)
@@ -569,9 +602,10 @@ def run_voice_preview(args):
 def print_options():
     """Print every choice the generate command accepts as JSON (read by the web UI)."""
     from faceless_shorts.config import GEMINI_VOICE_TRAITS
-    from faceless_shorts.integrations import GeminiClient, StockBRoll
+    from faceless_shorts.integrations import GeminiClient, HeyGenClient, StockBRoll
 
     gemini_key = GeminiClient.key_source()
+    heygen_key = HeyGenClient.key_source()
     # Short, for a list on a page; the command line gets the full steps from GeminiClient.problem().
     engine_fixes = {
         "gemini": None if gemini_key else "Needs a Gemini API key. Add one in Settings, or with: config --gemini-key -",
@@ -579,6 +613,7 @@ def print_options():
     video_fixes = {
         "stock": None if StockBRoll.available() else "Needs a free PEXELS_API_KEY or PIXABAY_API_KEY environment variable.",
         "gemini": engine_fixes["gemini"],
+        "heygen": None if heygen_key else "Needs a HeyGen API key. Add one in Settings, or with: config --heygen-key -",
     }
 
     def choices(engines, fixes, photos=frozenset()):
@@ -680,10 +715,14 @@ def print_options():
         # Your models themselves come from 'models list --json'; these are the rules for making one.
         "myModels": {
             "kinds": [{"value": key, "label": key.title()} for key in MODEL_KINDS],
+            "styles": my_models.MODEL_STYLES,
             "maxFeatured": my_models.MAX_FEATURED,
             "maxName": my_models.MAX_NAME,
             "maxDescription": my_models.MAX_DESCRIPTION,
+            "maxStyle": my_models.MAX_STYLE,
+            "maxPersonality": my_models.MAX_PERSONALITY,
             "describedByGemini": gemini_key is not None,
+            "canGenerateWithAi": gemini_key is not None,
         },
         # The key itself never leaves this computer's settings: only whether there is one, where from, and its last 4 characters.
         "gemini": {
@@ -701,6 +740,11 @@ def print_options():
                 for name, tone in GEMINI_VOICES.items()
             ],
             "defaultVoice": DEFAULT_GEMINI_VOICE,
+        },
+        "heygen": {
+            "configured": heygen_key is not None,
+            "source": heygen_key[1] if heygen_key else None,
+            "ending": heygen_key[0][-4:] if heygen_key else None,
         },
         "defaults": {
             "language": DEFAULT_LANGUAGE,
@@ -723,7 +767,7 @@ def print_options():
 def run_config(args):
     """Show the settings kept for this computer, or change one."""
     from faceless_shorts.integrations import (
-        GeminiClient, save_user_settings, user_settings_path,
+        GeminiClient, HeyGenClient, save_user_settings, user_settings_path,
     )
 
     changes = {}
@@ -738,6 +782,16 @@ def run_config(args):
             if accepted is None:
                 print(f"{why} The key is saved without being checked.")
         changes["gemini_api_key"] = key
+    if getattr(args, "heygen_key", None) is not None:
+        key = (sys.stdin.readline() if args.heygen_key == "-" else args.heygen_key).strip()
+        if key:
+            accepted, why = HeyGenClient.check_key(key)
+            if accepted is False:
+                print(why, file=sys.stderr)
+                sys.exit(2)
+            if accepted is None:
+                print(f"{why} The key is saved without being checked.")
+        changes["heygen_api_key"] = key
     if changes:
         save_user_settings(changes)
 
@@ -749,6 +803,12 @@ def run_config(args):
         where = "saved in the settings file" if gemini[1] == "settings" else f"from {gemini[1]} in this shell"
         print(f"Gemini: key ending in {gemini[0][-4:]}, {where}. {GeminiClient.check_key(gemini[0])[1]}")
         print("  Scripts and the voice-over work within Google's free limits; images and video need billing set up on the key.")
+    heygen = HeyGenClient.key_source()
+    if heygen is None:
+        print(f"HeyGen: no key. {HeyGenClient.problem()[1]}")
+    else:
+        where = "saved in the settings file" if heygen[1] == "settings" else f"from {heygen[1]} in this shell"
+        print(f"HeyGen: key ending in {heygen[0][-4:]}, {where}. {HeyGenClient.check_key(heygen[0])[1]}")
 
 
 def run_models(args):
@@ -768,9 +828,37 @@ def run_models(args):
 
 def _change_models(args):
     if args.models_command == "add":
-        return my_models.add(args.name, args.kind, args.image, args.description)
+        return my_models.add(
+            args.name,
+            args.kind,
+            args.image,
+            args.description,
+            style=args.style,
+            personality=args.personality,
+            default_voice=args.voice,
+        )
+    if args.models_command == "generate":
+        return my_models.generate(
+            args.name,
+            args.kind,
+            args.description,
+            style=args.style,
+            personality=args.personality,
+            default_voice=args.voice,
+        )
     if args.models_command == "edit":
-        return my_models.edit(args.model, name=args.name, kind=args.kind, description=args.description)
+        return my_models.edit(
+            args.model,
+            name=args.name,
+            kind=args.kind,
+            description=args.description,
+            style=args.style,
+            personality=args.personality,
+            default_voice=args.voice,
+            image_path=args.image,
+            regenerate=args.regenerate,
+            edit_prompt=args.edit_prompt,
+        )
     if args.models_command == "remove":
         return my_models.remove(args.model)
     return None
@@ -784,7 +872,7 @@ def _report_models(args, changed):
         print(json.dumps(result, ensure_ascii=False))
         return
     if changed is not None:
-        verb = {"add": "Added", "edit": "Saved", "remove": "Removed"}[args.models_command]
+        verb = {"add": "Added", "generate": "Generated", "edit": "Saved", "remove": "Removed"}[args.models_command]
         console.print(f"[green]{verb} {changed.name} ({changed.kind}).[/green]")
         if args.models_command == "add" and not changed.description:
             console.print("[yellow]It has no description, so engines that cannot see the photo only know it is "
@@ -932,6 +1020,7 @@ def main():
     gen_parser.add_argument("--whoosh", action="store_true", default=None, help="Force transition whoosh SFX on (even without background music)")
     gen_parser.add_argument("--no-whoosh", dest="whoosh", action="store_false", help="Disable transition whoosh SFX")
     gen_parser.add_argument("--voiceover", type=str, default=None, help="Path to your own recorded voiceover audio file (.mp3/.wav/.m4a)")
+    gen_parser.add_argument("--use-video-audio", action="store_true", help="Use each scene video clip's own built-in audio (e.g. Gemini Veo / HeyGen native speech & SFX) and skip separate TTS voiceover")
     gen_parser.add_argument("--voice-style", type=str, default="", help="Delivery tone direction for Gemini TTS (e.g. 'calm storyteller', 'whispering')")
     gen_parser.add_argument("--speech-mode", type=str, default="narrator", choices=["narrator", "dialogue"], help="'narrator' uses one narrator voice; 'dialogue' lets characters speak each scene in their own voices with talking animations")
     gen_parser.add_argument("--other-voice", type=str, default="", help="Voice for the second character when --speech-mode dialogue is selected")
@@ -945,10 +1034,12 @@ def main():
     gen_parser.add_argument("--stage", type=str, default="all", choices=["voice", "visuals", "all"], help="Run only up to a specific stage ('voice', 'visuals', or 'all') for step-by-step review")
     gen_parser.add_argument("--reuse-voiceover", action="store_true", help="Reuse existing voiceover + word timings from --project-dir")
     gen_parser.add_argument("--reuse-visuals", action="store_true", help="Reuse existing scene clips/images from --project-dir (fast re-assembly)")
+    gen_parser.add_argument("--force-reuse-visuals", action="store_true", help="Force reusing existing scene clips on disk even if prompts/settings changed (re-times locally with $0 AI cost)")
     gen_parser.add_argument("--regenerate-scene", type=int, action="append", default=[], help="1-based scene number to force-regenerate when --reuse-visuals is set (repeatable)")
     gen_parser.add_argument("--no-progress-bar", action="store_true", help="Disable the glowing bottom retention progress bar")
     gen_parser.add_argument("--save-preset", action="store_true", help="Save the generated script as a reusable preset JSON file")
     gen_parser.add_argument("--offline", action="store_true", help="Run offline without downloading AI images (forces procedural engine)")
+    gen_parser.add_argument("--plan-json", action="store_true", help="Dry-run: print JSON describing which scenes/voiceover will be reused vs regenerated and why")
 
     # draft script command (review/edit scenes before rendering)
     script_parser = subparsers.add_parser("script", help="Generate a draft script JSON for review/editing without rendering")
@@ -961,6 +1052,7 @@ def main():
     script_parser.add_argument("--tone", type=str, default="")
     script_parser.add_argument("--stickman", action="store_true", help="Ask the LLM to include stickman storyboard actions per scene")
     script_parser.add_argument("--dialogue", action="store_true", help="Write direct character dialogue (characters speak, no narrator)")
+    script_parser.add_argument("--featuring", type=str, default="", help="Comma-separated model ids or names to cast in this storyline")
     script_parser.add_argument("--json", action="store_true", help="Print compact JSON on stdout (used by the web UI)")
 
     # revise storyboard with user feedback
@@ -972,6 +1064,7 @@ def main():
     rev_parser.add_argument("--script-model", type=str, default="")
     rev_parser.add_argument("--stickman", action="store_true")
     rev_parser.add_argument("--dialogue", action="store_true", help="Keep script as direct character dialogue (no narrator)")
+    rev_parser.add_argument("--featuring", type=str, default="", help="Comma-separated model ids or names featured in this storyline")
     rev_parser.add_argument("--json", action="store_true")
 
     # voice preview command
@@ -998,11 +1091,12 @@ def main():
     subparsers.add_parser("prompt", help="Print LLM system prompt for Claude/Gemini/OpenCode")
     subparsers.add_parser("doctor", help="Diagnose free tool integrations (ffmpeg, whisper, comfyui, yt-dlp, ollama, ...)")
     subparsers.add_parser("options", help="Print every generate choice as JSON (used by the web UI)")
-    cfg_parser = subparsers.add_parser("config", help="Show or change the settings kept for this computer (the Gemini API key)")
+    cfg_parser = subparsers.add_parser("config", help="Show or change the settings kept for this computer (Gemini & HeyGen API keys)")
     cfg_parser.add_argument("--gemini-key", type=str, default=None, help="Gemini API key from aistudio.google.com/apikey. Pass - to type or pipe it in instead of putting it on the command line; an empty string forgets it")
+    cfg_parser.add_argument("--heygen-key", type=str, default=None, help="HeyGen API key from app.heygen.com/settings. Pass - to type or pipe it in instead of putting it on the command line; an empty string forgets it")
 
-    # your models: a person or object from a photo, kept on this computer
-    models_parser = subparsers.add_parser("models", help="Your models: a person or object made from a photo, to feature in shorts (list, add, edit, remove)")
+    # your models: a person or object from a photo or generated by AI, kept on this computer
+    models_parser = subparsers.add_parser("models", help="Your models: reusable AI-generated or photo characters/objects for reels (list, add, generate, edit, remove)")
     models_sub = models_parser.add_subparsers(dest="models_command")
     m_list = models_sub.add_parser("list", help="List your models")
     m_add = models_sub.add_parser("add", help="Make a model from a photo")
@@ -1010,14 +1104,30 @@ def main():
     m_add.add_argument("--kind", required=True, choices=list(MODEL_KINDS), help="What it is")
     m_add.add_argument("--image", required=True, help="The photo: one person or one object, clearly visible (JPEG, PNG or WebP)")
     m_add.add_argument("--description", default="", help="How it looks, for engines that cannot see the photo. Left out: Gemini writes it from the photo when a key is saved")
-    m_edit = models_sub.add_parser("edit", help="Rename a model, or change its kind or description")
+    m_add.add_argument("--style", default="", help="Optional visual style (e.g. '3D animated', 'anime', 'cinematic')")
+    m_add.add_argument("--personality", default="", help="Optional personality/backstory notes for multipart storylines")
+    m_add.add_argument("--voice", default="", help="Optional default voice id for this character")
+    m_gen = models_sub.add_parser("generate", help="Create a reusable model from a description using AI")
+    m_gen.add_argument("--name", required=True, help="What you call it, e.g. Detective Maya")
+    m_gen.add_argument("--kind", required=True, choices=list(MODEL_KINDS), help="What it is")
+    m_gen.add_argument("--description", required=True, help="Detailed description of how this character or object looks")
+    m_gen.add_argument("--style", default="", help="Optional visual style (e.g. '3D animated', 'anime', 'cinematic')")
+    m_gen.add_argument("--personality", default="", help="Optional personality/backstory notes for multipart storylines")
+    m_gen.add_argument("--voice", default="", help="Optional default voice id for this character")
+    m_edit = models_sub.add_parser("edit", help="Edit a model's metadata, replace its photo, or regenerate/refine its portrait with AI")
     m_edit.add_argument("model", help="The model's name or id")
     m_edit.add_argument("--name", default=None)
     m_edit.add_argument("--kind", default=None, choices=list(MODEL_KINDS))
     m_edit.add_argument("--description", default=None)
+    m_edit.add_argument("--style", default=None)
+    m_edit.add_argument("--personality", default=None)
+    m_edit.add_argument("--voice", default=None)
+    m_edit.add_argument("--image", default=None, help="Optional replacement photo file")
+    m_edit.add_argument("--regenerate", action="store_true", help="Regenerate the model's portrait from its description with AI")
+    m_edit.add_argument("--edit-prompt", default=None, help="AI instruction to refine the existing portrait (e.g. 'add round glasses')")
     m_remove = models_sub.add_parser("remove", help="Delete a model and its photo")
     m_remove.add_argument("model", help="The model's name or id")
-    for sub in (m_list, m_add, m_edit, m_remove):
+    for sub in (m_list, m_add, m_gen, m_edit, m_remove):
         sub.add_argument("--json", action="store_true", help="Print the result as JSON (used by the web UI)")
 
     # transcribe command (local Whisper via FFmpeg)

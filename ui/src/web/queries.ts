@@ -1,8 +1,9 @@
 // Every read and every change goes through here: one cache, one place for errors and refreshes.
 import { MutationCache, QueryClient, useMutation, useQuery } from "@tanstack/react-query";
-import type { CreateStoryboardPayload, ModelFields, RenderRequest, ReviseScriptRequest, ScriptRequest, Settings, UpdateStoryboardPayload } from "../shared/schema";
+import type { CreateStoryboardPayload, EditModelPayload, ModelFields, RenderRequest, ReviseScriptRequest, ScriptRequest, Settings, UpdateStoryboardPayload } from "../shared/schema";
 import { type Job, type QueuedJob, api } from "./api";
-import { go } from "./route";
+import { useNavigate } from "react-router";
+import { exportPath } from "./route";
 import { toast } from "./toast";
 import { isSocketConnected } from "./ws";
 
@@ -24,6 +25,15 @@ export const useProjectAssets = (projectName: string | null | undefined) =>
     enabled: Boolean(projectName),
   });
 
+export const useRenderPlan = (request: RenderRequest | null, enabled: boolean) =>
+  useQuery({
+    queryKey: ["render-plan", request ? JSON.stringify(request) : null],
+    queryFn: () => api.renderPlan(request!),
+    enabled: enabled && Boolean(request),
+    placeholderData: (prev) => prev,
+    staleTime: 5_000,
+  });
+
 let lastState: Job["state"] | null = null;
 let lastJobId: string | null = null;
 
@@ -33,6 +43,7 @@ export function handleJobSnapshot(answer: { job: Job | null; queue: QueuedJob[] 
   const id = answer.job?.id ?? null;
   if (lastState === "running" && state && (state !== "running" || id !== lastJobId)) {
     queryClient.invalidateQueries({ queryKey: ["videos"] });
+    queryClient.invalidateQueries({ queryKey: ["render-plan"] });
     if (state === "done") toast.ok("Your short is ready");
     if (state === "failed") toast.bad("The short could not be made. The reason is shown above the log.");
   }
@@ -116,15 +127,17 @@ export const useRemoveQueued = () =>
     onSuccess: refreshJob,
   });
 
-export const useDeleteVideo = () =>
-  useMutation({
+export const useDeleteVideo = () => {
+  const navigate = useNavigate();
+  return useMutation({
     mutationFn: api.deleteVideo,
     onSuccess: async () => {
-      go({ video: null });
+      navigate(exportPath());
       await queryClient.invalidateQueries({ queryKey: ["videos"] });
       toast.ok("Short deleted");
     },
   });
+};
 
 const keepModels = (answer: Awaited<ReturnType<typeof api.myModels>>) => queryClient.setQueryData(["models"], answer);
 
@@ -137,12 +150,30 @@ export const useAddModel = () =>
     },
   });
 
-export const useEditModel = () =>
+export const useGenerateModel = () =>
   useMutation({
-    mutationFn: ({ id, fields }: { id: string; fields: ModelFields }) => api.editModel(id, fields),
+    mutationFn: (fields: ModelFields) => api.generateModel(fields),
     onSuccess: (answer) => {
       keepModels(answer);
-      toast.ok("Model saved");
+      toast.ok(`${answer.changed?.name ?? "Model"} generated with AI`);
+    },
+  });
+
+export const useEditModel = () =>
+  useMutation({
+    mutationFn: ({ id, fields }: { id: string; fields: EditModelPayload }) => api.editModel(id, fields),
+    onSuccess: (answer, vars) => {
+      keepModels(answer);
+      toast.ok(vars.fields.editPrompt ? "Portrait refined with AI" : vars.fields.regenerate ? "Portrait regenerated with AI" : "Model saved");
+    },
+  });
+
+export const useReplaceModelPhoto = () =>
+  useMutation({
+    mutationFn: ({ id, photo, fields }: { id: string; photo: File; fields: ModelFields }) => api.replaceModelPhoto(id, photo, fields),
+    onSuccess: (answer) => {
+      keepModels(answer);
+      toast.ok("Model photo updated");
     },
   });
 
@@ -161,5 +192,30 @@ export const useSaveSettings = () =>
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["options"] });
       toast.ok("Settings saved");
+    },
+  });
+
+export const useWatcherStatus = (enabled = true) =>
+  useQuery({
+    queryKey: ["watcher"],
+    queryFn: api.watcherStatus,
+    enabled,
+  });
+
+export const useStartWatcher = () =>
+  useMutation({
+    mutationFn: ({ storyboardId, folder }: { storyboardId: string; folder?: string }) => api.startWatcher(storyboardId, folder),
+    onSuccess: (status) => {
+      queryClient.setQueryData(["watcher"], status);
+      toast.ok(`Watching ${status.folder} for downloaded clips`);
+    },
+  });
+
+export const useStopWatcher = () =>
+  useMutation({
+    mutationFn: api.stopWatcher,
+    onSuccess: (status) => {
+      queryClient.setQueryData(["watcher"], status);
+      toast.ok("Stopped watch-folder auto-import");
     },
   });

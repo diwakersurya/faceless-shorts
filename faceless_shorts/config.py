@@ -1234,14 +1234,16 @@ PEOPLE_KINDS = {"man", "woman", "boy", "girl"}
 # Engines that look at a model's photo; every other engine gets the model's description as words.
 # Gemini video starts from the scene's image (made with the photo), stick figures wear the face.
 PHOTO_IMAGE_ENGINES = {"gemini"}
-PHOTO_VIDEO_ENGINES = {"gemini", "stickman"}
+PHOTO_VIDEO_ENGINES = {"gemini", "heygen", "stickman"}
 
 # Scene video engines. `none` keeps the classic still image + Ken Burns motion.
 VIDEO_ENGINES = {
     "none": "Still image + Ken Burns camera motion",
+    "manual": "Gemini Web / Flow subscription (manual clip upload — $0 API)",
     "stickman": "Stick figures drawn by code (instant, free & offline, real motion)",
     "stock": "Stock B-roll clips (Pexels / Pixabay, free key, real motion)",
     "gemini": _gemini_label("video"),
+    "heygen": "HeyGen AI Video (heygen-video-1, online, API credits)",
 }
 DEFAULT_VIDEO_ENGINE = "none"
 

@@ -15,6 +15,7 @@ import {
   anyModelFields,
   createStoryboardSchema,
   duplicateStoryboardSchema,
+  editModelSchema,
   modelId,
   projectName as projectNameSchema,
   renderRequest,
@@ -25,8 +26,10 @@ import {
   updateStoryboardSchema,
   uploadName,
   videoName,
+  watcherStartSchema,
 } from "./shared/schema";
 import { StoryboardStore } from "./storyboards";
+import { ClipInboxWatcher, WATCHABLE_CLIP_EXTS, buildStandaloneVeoPrompt } from "./watcher";
 import app from "./web/index.html";
 
 const UI = resolve(import.meta.dir, "..");
@@ -303,6 +306,27 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
     process.exit(0);
   });
 
+async function renderPlan(req: RenderRequest) {
+  const scriptPath = join(tmpdir(), `faceless-plan-${crypto.randomUUID()}.json`);
+  if (req.script) await Bun.write(scriptPath, JSON.stringify(req.script, null, 2));
+  const projectDir = req.projectName ? join(PROJECTS, req.projectName) : undefined;
+  const args = [
+    ...buildArgs(req, join(tmpdir(), "plan-unused.mp4"), {
+      scriptJsonPath: req.script ? scriptPath : undefined,
+      projectDir,
+    }),
+    "--plan-json",
+  ];
+  try {
+    const proc = Bun.spawn([cfg.python, ...args], { cwd: REPO, env: pythonEnv(), stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    if (code !== 0) throw fail(400, lastLine(stderr) || "Could not compute render plan.");
+    return JSON.parse(stdout);
+  } finally {
+    await rm(scriptPath, { force: true });
+  }
+}
+
 // ------------------------------------------------------------------ draft script + voice preview + uploads
 async function draftScript(req: ScriptRequest) {
   const args = [
@@ -317,6 +341,7 @@ async function draftScript(req: ScriptRequest) {
     ...(req.tone ? [`--tone=${req.tone}`] : []),
     ...(req.stickman ? ["--stickman"] : []),
     ...(req.dialogue ? ["--dialogue"] : []),
+    ...(req.featuring?.length ? [`--featuring=${req.featuring.join(",")}`] : []),
     "--json",
   ];
   const proc = Bun.spawn([cfg.python, ...args], { cwd: REPO, env: pythonEnv(), stdout: "pipe", stderr: "pipe" });
@@ -340,6 +365,7 @@ async function reviseScript(req: ReviseScriptRequest) {
       ...(req.scriptModel ? [`--script-model=${req.scriptModel}`] : []),
       ...(req.stickman ? ["--stickman"] : []),
       ...(req.dialogue ? ["--dialogue"] : []),
+      ...(req.featuring?.length ? [`--featuring=${req.featuring.join(",")}`] : []),
       "--json",
     ];
     const proc = Bun.spawn([cfg.python, ...args], { cwd: REPO, env: pythonEnv(), stdout: "pipe", stderr: "pipe" });
@@ -416,6 +442,79 @@ async function handleUpload(req: Req) {
   return { file: stored, name: file.name || stored };
 }
 
+async function attachClipToScene(sbId: string, sceneIndex1Based: number, storedFile: string) {
+  const sb = storyboards.get(sbId);
+  if (!sb) throw fail(404, "That storyboard no longer exists.");
+  if (!Number.isInteger(sceneIndex1Based) || sceneIndex1Based < 1 || sceneIndex1Based > sb.script.scenes.length) {
+    throw fail(400, `Scene index must be between 1 and ${sb.script.scenes.length}.`);
+  }
+  const nextScript: DraftScript = {
+    ...sb.script,
+    scenes: sb.script.scenes.map((sc, i) => (i === sceneIndex1Based - 1 ? { ...sc, media_path: storedFile } : sc)),
+  };
+  const updated = storyboards.update(sbId, { script: nextScript });
+  if (!updated) throw fail(404, "That storyboard no longer exists.");
+  broadcast({ type: "storyboards" });
+  return updated;
+}
+
+async function handleSceneClipUpload(req: Req, sbId: string, sceneIndex1Based: number) {
+  const ct = (req.headers.get("content-type") || "").toLowerCase();
+  let stored: string;
+  let originalName: string;
+  if (ct.includes("multipart/form-data")) {
+    const uploaded = await handleUpload(req);
+    stored = uploaded.file;
+    originalName = uploaded.name;
+  } else {
+    const rawBuf = await req.arrayBuffer();
+    if (rawBuf.byteLength === 0) throw fail(400, "Empty clip upload.");
+    if (rawBuf.byteLength > MAX_UPLOAD_BYTES) throw fail(400, "File is larger than 100 MB.");
+    const rawName = req.headers.get("x-filename") || "";
+    const mime = ct.split(";")[0]?.trim() || "";
+    const extFromType = UPLOAD_EXTS[mime];
+    const extFromName = extname(rawName).toLowerCase();
+    const ext = extFromType || (WATCHABLE_CLIP_EXTS.has(extFromName) ? extFromName : ".mp4");
+    await mkdir(UPLOADS, { recursive: true });
+    stored = `${crypto.randomUUID()}${ext}`;
+    originalName = rawName || stored;
+    await Bun.write(join(UPLOADS, stored), new Uint8Array(rawBuf));
+  }
+  const storyboard = await attachClipToScene(sbId, sceneIndex1Based, stored);
+  return { storyboard, sceneIndex: sceneIndex1Based, file: stored, name: originalName };
+}
+
+const clipWatcher = new ClipInboxWatcher(
+  async (sbId, fullPath, fileName) => {
+    const sb = storyboards.get(sbId);
+    if (!sb) return null;
+    const projName = `sb-${sb.id.slice(0, 12)}`;
+    const projDir = join(PROJECTS, projName);
+    const nextIdx = sb.script.scenes.findIndex((sc, i) => {
+      if (sc.media_path) return false;
+      const num = String(i + 1).padStart(2, "0");
+      return !existsSync(join(projDir, `clip_scene_${num}.mp4`));
+    });
+    if (nextIdx < 0) return null;
+
+    const ext = extname(fileName).toLowerCase();
+    if (!WATCHABLE_CLIP_EXTS.has(ext)) return null;
+    await mkdir(UPLOADS, { recursive: true });
+    const stored = `${crypto.randomUUID()}${ext}`;
+    await copyFile(fullPath, join(UPLOADS, stored));
+    await attachClipToScene(sbId, nextIdx + 1, stored);
+    return {
+      fileName,
+      sceneIndex: nextIdx + 1,
+      uploadedAs: stored,
+      importedAt: Date.now(),
+    };
+  },
+  (status) => {
+    broadcast({ type: "watcher", status });
+  },
+);
+
 // ------------------------------------------------------------------ videos
 async function videos() {
   const names = existsSync(OUTPUT) ? (await readdir(OUTPUT)).filter((n) => videoName.safeParse(n).success) : [];
@@ -423,7 +522,37 @@ async function videos() {
     names.map(async (name) => {
       const info = await stat(join(OUTPUT, name));
       const meta = await Bun.file(join(OUTPUT, name.replace(/\.mp4$/, "_metadata.json"))).json().catch(() => null);
-      const hasProject = existsSync(join(OUTPUT, name.replace(/\.mp4$/, "_project.json")));
+      const projPath = join(OUTPUT, name.replace(/\.mp4$/, "_project.json"));
+      const hasProject = existsSync(projPath);
+      const proj = hasProject ? await Bun.file(projPath).json().catch(() => null) : null;
+      const rawSettings = proj && typeof proj.settings === "object" && proj.settings ? (proj.settings as Record<string, unknown>) : null;
+      const config = rawSettings
+        ? {
+            videoEngine: typeof rawSettings.videoEngine === "string" ? rawSettings.videoEngine : undefined,
+            imageEngine: typeof rawSettings.imageEngine === "string" ? rawSettings.imageEngine : undefined,
+            ttsEngine: typeof rawSettings.ttsEngine === "string" ? rawSettings.ttsEngine : undefined,
+            scriptEngine: typeof rawSettings.scriptEngine === "string" ? rawSettings.scriptEngine : undefined,
+            scriptModel: typeof rawSettings.scriptModel === "string" && rawSettings.scriptModel ? rawSettings.scriptModel : undefined,
+            language: typeof rawSettings.language === "string" ? rawSettings.language : undefined,
+            voice: typeof rawSettings.voice === "string" ? rawSettings.voice : undefined,
+            speechMode: typeof rawSettings.speechMode === "string" ? rawSettings.speechMode : undefined,
+            useVideoAudio: typeof rawSettings.useVideoAudio === "boolean" ? rawSettings.useVideoAudio : undefined,
+            artStyle: typeof rawSettings.artStyle === "string" ? rawSettings.artStyle : undefined,
+            transition: typeof rawSettings.transition === "string" ? rawSettings.transition : undefined,
+            quality: typeof rawSettings.quality === "string" ? rawSettings.quality : undefined,
+            effects: typeof rawSettings.effects === "string" ? rawSettings.effects : undefined,
+            music: typeof rawSettings.music === "string" ? rawSettings.music : undefined,
+            subtitlesEnabled: typeof rawSettings.subtitlesEnabled === "boolean" ? rawSettings.subtitlesEnabled : undefined,
+            subtitleStyle: typeof rawSettings.subtitleStyle === "string" ? rawSettings.subtitleStyle : undefined,
+            featuring: Array.isArray(rawSettings.featuring) ? (rawSettings.featuring as string[]) : undefined,
+            sceneCount:
+              typeof rawSettings.sceneCount === "number"
+                ? rawSettings.sceneCount
+                : Array.isArray(proj?.script?.scenes)
+                  ? proj.script.scenes.length
+                  : undefined,
+          }
+        : null;
       return {
         name,
         size: info.size,
@@ -432,6 +561,7 @@ async function videos() {
         caption: (meta?.tiktok?.caption as string | undefined) ?? null,
         tags: (meta?.youtube?.tags as string[] | undefined) ?? [],
         hasProject,
+        config,
       };
     }),
   );
@@ -450,11 +580,18 @@ async function videoProject(name: string | undefined) {
 }
 
 const PROJECT_ASSET_FILE = /^(master_voice\.(mp3|wav|m4a|ogg)|master_dialogue\.wav|image_scene_\d{2}\.jpg|styled_scene_\d{2}\.jpg|clip_scene_\d{2}\.mp4)$/;
-const CLONABLE_PROJECT_FILE =
-  /^(master_voice\.(mp3|wav|m4a|ogg)|master_dialogue\.wav|voice_meta\.json|visual_manifest\.json|image_scene_\d{2}\.jpg|styled_scene_\d{2}\.jpg|clip_scene_\d{2}\.mp4)$/;
+const CLONABLE_VISUAL_FILE = /^(visual_manifest\.json|image_scene_\d{2}\.jpg|styled_scene_\d{2}\.jpg|clip_scene_\d{2}\.mp4)$/;
+const CLONABLE_AUDIO_FILE = /^(master_voice\.(mp3|wav|m4a|ogg)|master_dialogue\.wav|voice_meta\.json)$/;
 
-/** Clone reusable visual & audio assets from a parent/source project into a new variant's project folder. */
-async function cloneProjectAssets(sourceProject: string | null | undefined, targetProject: string) {
+/** Clone selected reusable visual & audio assets from a parent/source project into a new variant's project folder. */
+async function cloneProjectAssets(
+  sourceProject: string | null | undefined,
+  targetProject: string,
+  opts: { visuals?: boolean; audio?: boolean } = {},
+) {
+  const carryVisuals = opts.visuals !== false;
+  const carryAudio = opts.audio !== false;
+  if (!carryVisuals && !carryAudio) return;
   if (!sourceProject || sourceProject === targetProject) return;
   const srcCheck = projectNameSchema.safeParse(sourceProject);
   const dstCheck = projectNameSchema.safeParse(targetProject);
@@ -466,7 +603,7 @@ async function cloneProjectAssets(sourceProject: string | null | undefined, targ
   const files = await readdir(srcDir);
   await Promise.all(
     files
-      .filter((f) => CLONABLE_PROJECT_FILE.test(f))
+      .filter((f) => (carryVisuals && CLONABLE_VISUAL_FILE.test(f)) || (carryAudio && CLONABLE_AUDIO_FILE.test(f)))
       .map((f) => copyFile(join(srcDir, f), join(dstDir, f)).catch(() => {})),
   );
 }
@@ -555,7 +692,18 @@ function videoPath(name: string | undefined) {
 }
 
 // ------------------------------------------------------------- your models
-type MyModel = { id: string; name: string; kind: string; description: string; created: number };
+type MyModel = {
+  id: string;
+  name: string;
+  kind: string;
+  description: string;
+  style?: string;
+  personality?: string;
+  defaultVoice?: string;
+  source?: string;
+  created: number;
+  updated?: number;
+};
 let modelsFolder: string | null = null;
 const PHOTO_TYPES: Record<string, string> = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp" };
 const MAX_PHOTO = 20_000_000;
@@ -569,24 +717,74 @@ async function myModels(args: string[] = ["list"]) {
   return answer;
 }
 
-const fieldArgs = (f: { name: string; kind: string; description: string }) => [`--name=${f.name}`, `--kind=${f.kind}`, `--description=${f.description}`];
+const fieldArgs = (f: { name: string; kind: string; description: string; style?: string; personality?: string; defaultVoice?: string }) => [
+  `--name=${f.name}`,
+  `--kind=${f.kind}`,
+  `--description=${f.description}`,
+  `--style=${f.style ?? ""}`,
+  `--personality=${f.personality ?? ""}`,
+  `--voice=${f.defaultVoice ?? ""}`,
+];
 
-async function addModel(req: Req) {
-  const form = await req.formData().catch(() => null);
+async function readPhotoUpload(form: FormData | null) {
   const photo = form?.get("photo");
   if (!(photo instanceof File) || photo.size === 0) throw fail(400, "Choose a photo.");
   const ext = PHOTO_TYPES[photo.type];
   if (!ext) throw fail(400, "Use a JPEG, PNG or WebP photo. (An iPhone HEIC photo: share it as JPEG, or take a screenshot of it.)");
   if (photo.size > MAX_PHOTO) throw fail(400, `The photo is larger than ${MAX_PHOTO / 1e6} MB. Use a smaller one.`);
-  const fields = anyModelFields.safeParse({ name: form!.get("name"), kind: form!.get("kind"), description: form!.get("description") ?? "" });
-  if (!fields.success) throw fail(400, fields.error.issues[0]?.message ?? "bad request");
   const upload = join(tmpdir(), `faceless-model-${crypto.randomUUID()}${ext}`);
   await Bun.write(upload, photo);
+  return upload;
+}
+
+const formModelFields = (form: FormData) =>
+  anyModelFields.safeParse({
+    name: form.get("name"),
+    kind: form.get("kind"),
+    description: form.get("description") ?? "",
+    style: form.get("style") ?? "",
+    personality: form.get("personality") ?? "",
+    defaultVoice: form.get("defaultVoice") ?? "",
+  });
+
+async function addModel(req: Req) {
+  const form = await req.formData().catch(() => null);
+  const upload = await readPhotoUpload(form);
+  const fields = formModelFields(form!);
+  if (!fields.success) {
+    await rm(upload, { force: true });
+    throw fail(400, fields.error.issues[0]?.message ?? "bad request");
+  }
   try {
     return await myModels(["add", ...fieldArgs(fields.data), `--image=${upload}`]);
   } finally {
     await rm(upload, { force: true });
   }
+}
+
+async function editModel(req: Req) {
+  const id = modelParam(req);
+  const contentType = req.headers.get("content-type") ?? "";
+  if (contentType.includes("multipart/form-data")) {
+    const form = await req.formData().catch(() => null);
+    const upload = await readPhotoUpload(form);
+    const fields = formModelFields(form!);
+    if (!fields.success) {
+      await rm(upload, { force: true });
+      throw fail(400, fields.error.issues[0]?.message ?? "bad request");
+    }
+    try {
+      return await myModels(["edit", id, ...fieldArgs(fields.data), `--image=${upload}`]);
+    } finally {
+      await rm(upload, { force: true });
+    }
+  }
+  const payload = await body(req, editModelSchema);
+  const extra = [
+    ...(payload.regenerate ? ["--regenerate"] : []),
+    ...(payload.editPrompt ? [`--edit-prompt=${payload.editPrompt}`] : []),
+  ];
+  return await myModels(["edit", id, ...fieldArgs(payload), ...extra]);
 }
 
 function modelParam(req: Req) {
@@ -633,6 +831,12 @@ const server = Bun.serve({
   development: process.argv.includes("--dev"),
   routes: {
     "/": app,
+    "/studio": app,
+    "/studio/:step": app,
+    "/models": app,
+    "/models/:id": app,
+    "/exports": app,
+    "/exports/:video": app,
     "/icon.png": () => new Response(Bun.file(join(import.meta.dir, "web/icon.png"))),
     "/api/options": {
       GET: api(async () => {
@@ -642,12 +846,21 @@ const server = Bun.serve({
     },
     "/api/settings": {
       PUT: api(async (req) => {
-        const { geminiKey } = await body(req, settingsSchema);
-        const keyArgs = geminiKey === undefined ? [] : ["--gemini-key=-"];
+        const { geminiKey, heygenKey } = await body(req, settingsSchema);
+        const keyArgs: string[] = [];
+        const stdinLines: string[] = [];
+        if (geminiKey !== undefined) {
+          keyArgs.push("--gemini-key=-");
+          stdinLines.push(geminiKey);
+        }
+        if (heygenKey !== undefined) {
+          keyArgs.push("--heygen-key=-");
+          stdinLines.push(heygenKey);
+        }
         const proc = Bun.spawn([cfg.python, "-m", "faceless_shorts", "config", ...keyArgs], {
           cwd: REPO,
           env: pythonEnv(),
-          stdin: geminiKey === undefined ? "ignore" : new Blob([geminiKey + "\n"]),
+          stdin: stdinLines.length === 0 ? "ignore" : new Blob([stdinLines.join("\n") + "\n"]),
           stdout: "ignore",
           stderr: "pipe",
         });
@@ -664,13 +877,21 @@ const server = Bun.serve({
     "/api/script/revise": {
       POST: api(async (req) => json({ script: await reviseScript(await body(req, reviseScriptSchema)) })),
     },
+    "/api/plan": {
+      POST: api(async (req) => json(await renderPlan(await body(req, renderRequest)))),
+    },
     "/api/storyboards": {
       GET: api(() => json({ storyboards: storyboards.list() })),
       POST: api(async (req) => {
         const parsed = await body(req, createStoryboardSchema);
         const created = storyboards.create(parsed);
         const srcProj = parsed.sourceProject || (parsed.parentId ? `sb-${parsed.parentId.slice(0, 12)}` : null);
-        if (srcProj) await cloneProjectAssets(srcProj, `sb-${created.id.slice(0, 12)}`);
+        if (srcProj) {
+          await cloneProjectAssets(srcProj, `sb-${created.id.slice(0, 12)}`, {
+            visuals: parsed.carryForward?.visuals ?? true,
+            audio: parsed.carryForward?.audio ?? true,
+          });
+        }
         broadcast({ type: "storyboards" });
         return json({ storyboard: created, storyboards: storyboards.list() }, 201);
       }),
@@ -691,10 +912,12 @@ const server = Bun.serve({
         broadcast({ type: "storyboards" });
         return json({ storyboard: updated, storyboards: storyboards.list() });
       }),
-      DELETE: api((req) => {
+      DELETE: api(async (req) => {
         const id = storyboardId.safeParse(req.params.id);
         if (!id.success) throw fail(400, "Invalid storyboard id.");
         if (!storyboards.remove(id.data)) throw fail(404, "That storyboard no longer exists.");
+        const projDir = join(PROJECTS, `sb-${id.data.slice(0, 12)}`);
+        await rm(projDir, { recursive: true, force: true }).catch(() => {});
         broadcast({ type: "storyboards" });
         return json({ deleted: id.data, storyboards: storyboards.list() });
       }),
@@ -710,6 +933,63 @@ const server = Bun.serve({
         broadcast({ type: "storyboards" });
         return json({ storyboard: copy, storyboards: storyboards.list() }, 201);
       }),
+    },
+    "/api/storyboards/:id/prompts": {
+      GET: api(async (req) => {
+        const id = storyboardId.safeParse(req.params.id);
+        if (!id.success) throw fail(400, "Invalid storyboard id.");
+        const sb = storyboards.get(id.data);
+        if (!sb) throw fail(404, "That storyboard no longer exists.");
+        const projName = `sb-${sb.id.slice(0, 12)}`;
+        const assets = await projectAssets(projName);
+        const scenes = sb.script.scenes.map((sc, i) => {
+          const durationSec = assets.voice?.sceneDurations?.[i] ?? sc.duration_estimate ?? null;
+          const existingAsset = assets.scenes.find((a) => a.index === i + 1);
+          const hasClip = Boolean(sc.media_path || existingAsset?.clipUrl);
+          return {
+            index: i + 1,
+            speaker: sc.speaker || "Narrator",
+            text: sc.text,
+            visualPrompt: sc.visual_prompt,
+            veoPrompt: buildStandaloneVeoPrompt(sb.script, sc, i, durationSec),
+            durationSec,
+            mediaPath: sc.media_path ?? null,
+            hasClip,
+          };
+        });
+        const nextMissingScene = scenes.find((sc) => !sc.hasClip)?.index ?? null;
+        return json({
+          storyboardId: sb.id,
+          name: sb.name,
+          variantLabel: sb.variantLabel,
+          projectName: projName,
+          visualStyle: sb.script.visual_style ?? "",
+          nextMissingScene,
+          scenes,
+        });
+      }),
+    },
+    "/api/storyboards/:id/scenes/:index/clip": {
+      POST: api(async (req) => {
+        const id = storyboardId.safeParse(req.params.id);
+        if (!id.success) throw fail(400, "Invalid storyboard id.");
+        const sceneNum = Number(req.params.index);
+        return json(await handleSceneClipUpload(req, id.data, sceneNum), 201);
+      }),
+    },
+    "/api/watcher": {
+      GET: api(() => json(clipWatcher.status())),
+    },
+    "/api/watcher/start": {
+      POST: api(async (req) => {
+        const payload = await body(req, watcherStartSchema);
+        if (!storyboards.get(payload.storyboardId)) throw fail(404, "Save the storyboard first before starting auto-import.");
+        const status = await clipWatcher.start(payload.storyboardId, payload.folder);
+        return json(status);
+      }),
+    },
+    "/api/watcher/stop": {
+      POST: api(() => json(clipWatcher.stop())),
     },
     "/api/voice-preview": {
       GET: api((req) => voicePreview(new URL(req.url))),
@@ -740,9 +1020,17 @@ const server = Bun.serve({
         return json(answer);
       }),
     },
+    "/api/models/generate": {
+      POST: api(async (req) => {
+        const fields = await body(req, anyModelFields);
+        const answer = await myModels(["generate", ...fieldArgs(fields)]);
+        broadcast({ type: "models", data: answer });
+        return json(answer);
+      }),
+    },
     "/api/models/:id": {
       PATCH: api(async (req) => {
-        const answer = await myModels(["edit", modelParam(req), ...fieldArgs(await body(req, anyModelFields))]);
+        const answer = await editModel(req);
         broadcast({ type: "models", data: answer });
         return json(answer);
       }),

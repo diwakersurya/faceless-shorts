@@ -180,6 +180,21 @@ class VisualManager:
             return image_path
 
     # --------------------------------------------------------------- AI VIDEO
+    @staticmethod
+    def _has_audio_stream(media_path: str) -> bool:
+        """Return True if *media_path* contains at least one audio stream."""
+        try:
+            res = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "a:0",
+                    "-show_entries", "stream=codec_type", "-of", "csv=p=0", media_path,
+                ],
+                capture_output=True, text=True, timeout=5,
+            )
+            return res.returncode == 0 and "audio" in (res.stdout or "")
+        except (OSError, subprocess.SubprocessError):
+            return False
+
     def render_ai_video_clip(
         self,
         prompt: str,
@@ -191,6 +206,7 @@ class VisualManager:
         engine: str = "gemini",
         models: Sequence[Model] = (),
         start_image: Optional[str] = None,
+        keep_audio: bool = False,
     ) -> Optional[str]:
         """
         Generate a real-motion scene clip with a video engine ("gemini" or "stock") and fit it to
@@ -223,22 +239,86 @@ class VisualManager:
                 shutil.copyfile(downloaded, raw_path)
             return self.fit_custom_video_clip(raw_path, output_video_path, duration, fps=fps, width=width, height=height)
 
+        if engine == "heygen":
+            from faceless_shorts.integrations import HeyGenClient
+            client = HeyGenClient()
+            aspect_ratio = "9:16" if portrait else "16:9"
+            clip_seconds = float(client.seconds_for(duration))
+
+            # Upload each featured character model's reference portrait once (cached by SHA1)
+            # and pass it in HeyGen's reference_to_video mode with <Picture N> tags for consistency.
+            ref_images: List[Dict[str, str]] = []
+            ref_hashes: List[str] = []
+            pic_notes: List[str] = []
+            for m in models or ():
+                photo_file = getattr(m, "photo_path", None)
+                if photo_file and os.path.exists(photo_file):
+                    asset_id = client.upload_asset(photo_file, cache_dir=self.cache_dir)
+                    if asset_id:
+                        pic_idx = len(ref_images) + 1
+                        ref_images.append({"type": "asset_id", "asset_id": asset_id})
+                        ref_hashes.append(_file_hash(photo_file))
+                        desc = f" ({m.description})" if getattr(m, "description", "") else ""
+                        pic_notes.append(f"{m.name} is the EXACT character shown in <Picture {pic_idx}>{desc}")
+            heygen_prompt = full_prompt + ". No captions or text on screen."
+            if pic_notes:
+                heygen_prompt = (
+                    "Maintain exact character consistency across all shots: "
+                    + "; ".join(pic_notes)
+                    + ". "
+                    + heygen_prompt
+                )
+
+            base_made_by = [aspect_ratio, client.model, *ref_hashes]
+            key = "|".join([heygen_prompt, str(clip_seconds), *base_made_by])
+            shared_key = "|".join([heygen_prompt, *base_made_by])
+            raw_path = os.path.join(self.cache_dir, f"heygen_{hashlib.sha1(key.encode()).hexdigest()[:16]}.mp4")
+            shared_path = os.path.join(self.cache_dir, f"heygen_{hashlib.sha1(shared_key.encode()).hexdigest()[:16]}.mp4")
+            if not os.path.exists(raw_path) and os.path.exists(shared_path):
+                raw_path = shared_path
+            elif not os.path.exists(raw_path):
+                if not client.generate_video(
+                    heygen_prompt,
+                    raw_path,
+                    duration=clip_seconds,
+                    aspect_ratio=aspect_ratio,
+                    reference_images=ref_images or None,
+                ):
+                    return None
+                try:
+                    shutil.copyfile(raw_path, shared_path)
+                except OSError:
+                    pass
+            return self.fit_custom_video_clip(
+                raw_path, output_video_path, duration, fps=fps, width=width, height=height, keep_audio=keep_audio
+            )
+
         if engine != "gemini":
             return None
 
         client = GeminiClient()
         full_prompt += ". No captions or text on screen."  # the subtitles are added later, by this tool
         clip_seconds = float(client.seconds_for(duration))
-        made_by = [str(clip_seconds), str(portrait), client.model("video"), client.video_resolution(),
-                   *([_file_hash(start_image)] if start_image else [])]
 
         # A clip costs money (Gemini), so raw clips are cached by what produced them.
-        key = "|".join([full_prompt, *made_by])
+        # Also keep a duration-agnostic cache key so translating the same scene into another language
+        # (with a slightly different voiceover duration) reuses the already-generated video clip.
+        base_made_by = [str(portrait), client.model("video"), client.video_resolution(),
+                        *([_file_hash(start_image)] if start_image else [])]
+        key = "|".join([full_prompt, str(clip_seconds), *base_made_by])
+        shared_key = "|".join([full_prompt, *base_made_by])
         raw_path = os.path.join(self.cache_dir, f"{engine}_{hashlib.sha1(key.encode()).hexdigest()[:16]}.mp4")
-        if not os.path.exists(raw_path):
+        shared_path = os.path.join(self.cache_dir, f"{engine}_{hashlib.sha1(shared_key.encode()).hexdigest()[:16]}.mp4")
+        if not os.path.exists(raw_path) and os.path.exists(shared_path):
+            raw_path = shared_path
+        elif not os.path.exists(raw_path):
             opening = {"start_image": start_image} if start_image else {}
             if not client.generate(full_prompt, raw_path, duration, portrait=portrait, **opening):
                 return None
+            try:
+                shutil.copyfile(raw_path, shared_path)
+            except OSError:
+                pass
 
         # A scene longer than the model's longest clip (~5 s FastMetal, 15 s Gemini) is slowed down to fill it.
         # TODO: chain a second clip (or interpolate frames) if slow motion on 6s+ scenes looks choppy.
@@ -250,12 +330,27 @@ class VisualManager:
             f"crop={width}:{height},fps={fps},{art_filter},format=yuv420p"
         )
         os.makedirs(os.path.dirname(os.path.abspath(output_video_path)), exist_ok=True)
+        has_audio = keep_audio and self._has_audio_stream(raw_path)
+        if keep_audio and has_audio:
+            audio_args = ["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k"]
+            extra_in: List[str] = []
+            map_args: List[str] = []
+        elif keep_audio:
+            extra_in = ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+            map_args = ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+            audio_args = ["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k"]
+        else:
+            extra_in = []
+            map_args = []
+            audio_args = ["-an"]
         cmd = [
             "ffmpeg", "-y",
             "-i", raw_path,
+            *extra_in,
             "-vf", fit_filter,
+            *map_args,
             "-t", str(duration),
-            "-an",
+            *audio_args,
             "-c:v", "libx264",
             "-preset", "faster",
             "-pix_fmt", "yuv420p",
@@ -276,6 +371,8 @@ class VisualManager:
         fps: Optional[int] = None,
         width: Optional[int] = None,
         height: Optional[int] = None,
+        apply_grade: bool = True,
+        keep_audio: bool = False,
     ) -> Optional[str]:
         """Fit a user-provided or stock video clip to canvas, fps, art grade, and exact duration (looping if shorter)."""
         if not source_video_path or not os.path.exists(source_video_path):
@@ -284,19 +381,34 @@ class VisualManager:
         width = width or self.width
         height = height or self.height
         style_config = ART_STYLES.get(self.art_style, ART_STYLES["hyperreal"])
-        art_filter = style_config.get("ffmpeg_filter", "eq=contrast=1.05:saturation=1.05")
+        art_filter = f",{style_config.get('ffmpeg_filter', 'eq=contrast=1.05:saturation=1.05')}" if apply_grade else ""
         fit_filter = (
             f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-            f"crop={width}:{height},fps={fps},{art_filter},format=yuv420p"
+            f"crop={width}:{height},fps={fps}{art_filter},format=yuv420p"
         )
         os.makedirs(os.path.dirname(os.path.abspath(output_video_path)), exist_ok=True)
+        has_audio = keep_audio and self._has_audio_stream(source_video_path)
+        if keep_audio and has_audio:
+            extra_in: List[str] = []
+            map_args: List[str] = ["-map", "0:v:0", "-map", "0:a:0"]
+            audio_args = ["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k"]
+        elif keep_audio:
+            extra_in = ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+            map_args = ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+            audio_args = ["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "192k"]
+        else:
+            extra_in = []
+            map_args = []
+            audio_args = ["-an"]
         cmd = [
             "ffmpeg", "-y",
             "-stream_loop", "-1",
             "-i", source_video_path,
+            *extra_in,
             "-vf", fit_filter,
+            *map_args,
             "-t", str(duration),
-            "-an",
+            *audio_args,
             "-c:v", "libx264",
             "-preset", "faster",
             "-pix_fmt", "yuv420p",
@@ -328,7 +440,7 @@ class VisualManager:
         fps = fps or self.fps
         width = width or self.width
         height = height or self.height
-        total_frames = max(int(duration * fps), 30)
+        total_frames = max(int(round(duration * fps)), 1)
 
         # Dynamic high-impact camera motion formulas
         if motion.startswith("theatre_"):

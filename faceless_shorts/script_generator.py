@@ -8,7 +8,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, asdict, field
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Sequence
 
 @dataclass
 class Scene:
@@ -775,6 +775,7 @@ def _llm_lookup(
     tone: str = "",
     for_stickman: bool = False,
     model: Optional[str] = None,
+    models: Sequence = (),
 ) -> Optional[VideoScript]:
     """Ask a free local LLM (Ollama / OpenAI-compatible) for a fresh script.
     Returns None instantly when no LLM is reachable."""
@@ -783,7 +784,7 @@ def _llm_lookup(
         writer = LLMScriptWriter()
         if not writer.available():
             return None
-        extra_prompt = LLM_SYSTEM_PROMPT + _direction_instructions(scene_count, tone, for_stickman)
+        extra_prompt = LLM_SYSTEM_PROMPT + _direction_instructions(scene_count, tone, for_stickman, models=models)
         data = writer.write_script(
             topic=topic,
             language=language,
@@ -800,12 +801,22 @@ def _direction_instructions(
     tone: str,
     for_stickman: bool,
     dialogue_mode: bool = False,
+    models: Sequence = (),
 ) -> str:
     notes = []
     if scene_count:
         notes.append(f"Write exactly {max(2, min(12, int(scene_count)))} scenes.")
     if tone and tone.strip():
         notes.append(f"Tone and creative direction: {tone.strip()}.")
+    if models:
+        from faceless_shorts import my_models
+        brief = my_models.script_brief(models)
+        notes.append(
+            "RECURRING CHARACTER / OBJECT MODELS (keep them 100% consistent across every scene and multipart episodes):\n"
+            f"{brief}\n"
+            "  Use their exact names in 'cast', 'speaker' (when speaking), 'visual_style', and every scene's 'visual_prompt' where they appear. "
+            "Optionally set each scene's 'featuring' array to the model id(s) visible in that specific shot (or omit to feature all of them)."
+        )
     if dialogue_mode:
         notes.append(
             "DIALOGUE MODE (Characters speak, NO narrator): Every scene's 'text' MUST be direct spoken dialogue "
@@ -844,6 +855,7 @@ def _script_from_data(data: Optional[Dict], topic: str) -> Optional[VideoScript]
                 visual_prompt=s.get("visual_prompt", ""),
                 motion=s.get("motion", "punch_zoom_in"),
                 stick=s.get("stick") if isinstance(s.get("stick"), dict) else None,
+                featuring=list(s["featuring"]) if isinstance(s.get("featuring"), list) else None,
                 headline=s.get("headline") or None,
                 speaker=str(s.get("speaker")).strip() if s.get("speaker") else None,
             )
@@ -880,6 +892,7 @@ def _gemini_lookup(
     for_stickman: bool = False,
     model: Optional[str] = None,
     dialogue_mode: bool = False,
+    models: Sequence = (),
 ) -> Optional[VideoScript]:
     """Ask Gemini (online) for a fresh script. None when there is no key or no usable script comes back."""
     from faceless_shorts.config import LANGUAGES, SCENE_MOTIONS
@@ -893,7 +906,7 @@ def _gemini_lookup(
         f"IMPORTANT for visual continuity: include a top-level 'visual_style' string describing the shared setting, lighting, color palette, and recurring character appearances so every scene connects into ONE cohesive reel, and make each scene's visual_prompt flow seamlessly from the previous scene.\n"
         f"IMPORTANT for voices: include a top-level 'cast' object mapping each speaking role (e.g. 'Narrator' or character names like 'Kid', 'Mom', 'Grandpa') to a concise description that ALWAYS states their gender, age group (child/young/adult/older), and role/tone (e.g. 'warm adult female, caring mother' or 'curious child boy, energetic kid'), and set 'speaker' on every scene to the role speaking that line.\n"
         f"Give each scene a different motion from this list: {', '.join(SCENE_MOTIONS)}."
-        f"{_direction_instructions(scene_count, tone, for_stickman, dialogue_mode=dialogue_mode)}"
+        f"{_direction_instructions(scene_count, tone, for_stickman, dialogue_mode=dialogue_mode, models=models)}"
     )
     return _script_from_data(GeminiClient().write_json(prompt, system=LLM_SYSTEM_PROMPT, model=model), topic)
 
@@ -906,6 +919,7 @@ def revise_script(
     script_model: Optional[str] = None,
     for_stickman: bool = False,
     dialogue_mode: bool = False,
+    models: Sequence = (),
 ) -> Optional[VideoScript]:
     """Revise an existing storyboard JSON using user feedback while preserving visual continuity and cast."""
     from faceless_shorts.config import LANGUAGES, SCENE_MOTIONS
@@ -920,7 +934,7 @@ def revise_script(
         f"Keep spoken text in {spoken} and visual_prompt/visual_style in English. "
         f"Preserve visual continuity across all scenes and keep 'speaker' on every scene. "
         f"Motions must come from: {', '.join(SCENE_MOTIONS)}."
-        f"{_direction_instructions(None, '', for_stickman, dialogue_mode=dialogue_mode)}"
+        f"{_direction_instructions(None, '', for_stickman, dialogue_mode=dialogue_mode, models=models)}"
     )
     data = GeminiClient().write_json(prompt, system=LLM_SYSTEM_PROMPT, model=script_model)
     return _script_from_data(data, script.title or script.niche)
@@ -935,6 +949,7 @@ def create_or_get_script(
     for_stickman: bool = False,
     script_model: Optional[str] = None,
     dialogue_mode: bool = False,
+    models: Sequence = (),
 ) -> VideoScript:
     """
     Unified resolver:
@@ -957,6 +972,7 @@ def create_or_get_script(
             for_stickman=for_stickman,
             model=script_model,
             dialogue_mode=dialogue_mode,
+            models=models,
         )
         if gemini_script:
             return gemini_script
@@ -985,11 +1001,12 @@ def create_or_get_script(
                 for_stickman=for_stickman,
                 model=script_model,
                 dialogue_mode=dialogue_mode,
+                models=models,
             )
             if gemini_script:
                 return gemini_script
         llm_script = _llm_lookup(
-            niche_or_topic, lang, scene_count=scene_count, tone=tone, for_stickman=for_stickman, model=script_model
+            niche_or_topic, lang, scene_count=scene_count, tone=tone, for_stickman=for_stickman, model=script_model, models=models
         )
         if llm_script:
             return llm_script

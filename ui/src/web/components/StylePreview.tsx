@@ -11,7 +11,7 @@ const s = stylex.create({
     minHeight: 72,
     padding: "var(--spacing-3)",
     borderRadius: "var(--radius-element)",
-    background: "linear-gradient(135deg, #17171d 0%, #262235 100%)",
+    background: "linear-gradient(135deg, #161616 0%, #222222 100%)",
     border: "1px solid var(--color-border)",
     textAlign: "center",
     overflow: "hidden",

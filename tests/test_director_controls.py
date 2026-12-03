@@ -229,6 +229,56 @@ class TestDirectorControls(unittest.TestCase):
                 renderer._scene_visual_fingerprint(hi_scene, "cozy anime", "stickman", []),
             )
 
+    def test_synthesize_dialogue_has_zero_audio_timing_drift(self):
+        import wave
+        from faceless_shorts.script_generator import Scene, VideoScript
+        from faceless_shorts.tts_engine import AudioResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Create two real PCM WAV clips of exact known durations (1.2s and 0.9s),
+            # while intentionally reporting inflated/wrong res.duration_sec (2.0s and 1.8s).
+            def make_wav(name: str, seconds: float) -> str:
+                p = os.path.join(tmp, name)
+                with wave.open(p, "wb") as wf:
+                    wf.setnchannels(2)
+                    wf.setsampwidth(2)
+                    wf.setframerate(48000)
+                    wf.writeframes(b"\x00\x00\x00\x00" * int(48000 * seconds))
+                return p
+
+            wav1 = make_wav("s1.wav", 1.2)
+            wav2 = make_wav("s2.wav", 0.9)
+            fake_results = [
+                AudioResult(audio_path=wav1, duration_sec=2.0, words=[WordTimestamp("Hi", 0.1, 0.5, 0.4)], text="Hi"),
+                AudioResult(audio_path=wav2, duration_sec=1.8, words=[WordTimestamp("Hey", 0.1, 0.6, 0.5)], text="Hey"),
+            ]
+            renderer = VideoRenderer(work_dir=tmp, speech_mode="dialogue")
+            renderer.tts = mock.Mock()
+            renderer.tts.synthesize.side_effect = fake_results
+            script = VideoScript(
+                title="Dialogue sync",
+                niche="custom",
+                target_duration=10,
+                hook="Hi",
+                scenes=[
+                    Scene(index=1, text="Hi", visual_prompt="room", speaker="Mom"),
+                    Scene(index=2, text="Hey", visual_prompt="room", speaker="Kid"),
+                ],
+                cta="",
+                tags=[],
+            )
+            master_wav, words, total_dur, timings = renderer._synthesize_dialogue(script)
+            with wave.open(master_wav, "rb") as wf:
+                actual_master_dur = wf.getnframes() / float(wf.getframerate())
+            # Exact match to the millisecond: no inflated estimate drift!
+            self.assertAlmostEqual(total_dur, 2.1, places=3)
+            self.assertAlmostEqual(actual_master_dur, 2.1, places=3)
+            self.assertAlmostEqual(timings[0][2], 1.2, places=3)
+            self.assertAlmostEqual(timings[1][0], 1.2, places=3)
+            self.assertAlmostEqual(timings[1][2], 0.9, places=3)
+            # Second scene's word timestamp starts at exact scene 2 offset (1.2 + 0.1 = 1.3s)
+            self.assertAlmostEqual(words[1].start_sec, 1.3, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,14 +37,14 @@ const s = stylex.create({
     transition: "border-color 140ms ease, box-shadow 140ms ease",
   },
   clipSelected: {
-    borderColor: "var(--color-accent, #2563eb)",
-    boxShadow: "0 0 0 2px rgba(59, 130, 246, 0.25)",
+    borderColor: "var(--studio-accent)",
+    boxShadow: "0 0 0 2px var(--studio-accent-soft)",
   },
   thumbWrap: {
     position: "relative",
     width: "100%",
     height: 76,
-    backgroundColor: "#14141a",
+    backgroundColor: "#141414",
     overflow: "hidden",
     display: "flex",
     alignItems: "center",
@@ -59,7 +59,7 @@ const s = stylex.create({
   thumbPlaceholder: {
     width: "100%",
     height: "100%",
-    background: "linear-gradient(135deg, #1d1c28 0%, #2a243d 100%)",
+    background: "linear-gradient(135deg, #1a1a1a 0%, #262626 100%)",
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
@@ -91,8 +91,8 @@ const s = stylex.create({
     width: 8,
     height: 8,
     borderRadius: "50%",
-    backgroundColor: "#22c55e",
-    boxShadow: "0 0 0 2px rgba(0,0,0,0.5)",
+    backgroundColor: "var(--studio-emerald, #10b981)",
+    boxShadow: "0 0 0 2px rgba(0,0,0,0.45)",
   },
   clipBody: {
     padding: "var(--spacing-2)",
@@ -149,7 +149,10 @@ const s = stylex.create({
     paddingBlock: "var(--spacing-2)",
     paddingInline: "var(--spacing-3)",
     borderRadius: "var(--radius-element)",
-    backgroundColor: "var(--color-background-surface)",
+    backgroundColor: "var(--studio-cyan-soft)",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "var(--studio-cyan-border)",
     cursor: "pointer",
   },
   timecode: {
@@ -158,6 +161,14 @@ const s = stylex.create({
     color: "var(--color-text-secondary)",
   },
 });
+
+const SCENE_GRADIENTS = [
+  "linear-gradient(135deg, #b91c1c 0%, #f97316 100%)",
+  "linear-gradient(135deg, #0369a1 0%, #06b6d4 100%)",
+  "linear-gradient(135deg, #047857 0%, #10b981 100%)",
+  "linear-gradient(135deg, #b45309 0%, #f59e0b 100%)",
+  "linear-gradient(135deg, #be123c 0%, #fb7185 100%)",
+];
 
 const fmtTimecode = (sec: number) => {
   const m = Math.floor(sec / 60);
@@ -241,7 +252,12 @@ export function TimelineStrip({
                     {asset?.imageUrl ? (
                       <img {...stylex.props(s.thumb)} src={asset.imageUrl} alt={`Scene ${sceneNum}`} />
                     ) : (
-                      <div {...stylex.props(s.thumbPlaceholder)}>SCENE {String(sceneNum).padStart(2, "0")}</div>
+                      <div
+                        {...stylex.props(s.thumbPlaceholder)}
+                        style={{ background: SCENE_GRADIENTS[idx % SCENE_GRADIENTS.length], color: "rgba(255,255,255,0.88)" }}
+                      >
+                        SCENE {String(sceneNum).padStart(2, "0")}
+                      </div>
                     )}
                     <div {...stylex.props(s.thumbOverlay)}>
                       <span {...stylex.props(s.timeChip)}>

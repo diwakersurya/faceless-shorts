@@ -1,54 +1,51 @@
-// Which short is open, kept in the address so a reload, the back button or a shared link works:
-//   #/video/why-foxes-hunt-20261126-091500.mp4
-import { useSyncExternalStore } from "react";
-import { videoName } from "../shared/schema";
-import { toast } from "./toast";
+// Typed URL path builders & param validators for react-router routes:
+//   /studio, /studio/:step (?storyboard=<uuid>)
+//   /models, /models/:id
+//   /exports, /exports/:video
+import { modelId as modelIdSchema, storyboardId as storyboardIdSchema, videoName } from "../shared/schema";
 
-export type Route = { video: string | null };
-const HOME: Route = { video: null };
+export type AppView = "studio" | "models" | "exports";
+export type StudioStep = "story" | "storyboard" | "voices" | "videos" | "export";
 
-/** The address is typed by people and pasted from anywhere, so it is checked. */
-export function parse(hash: string): Route | null {
-  let parts: string[];
-  try {
-    parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
-  } catch {
-    return null;
-  }
-  if (!parts.length) return HOME;
-  const name = parts[0] === "video" && parts.length === 2 ? videoName.safeParse(parts[1]) : null;
-  return name?.success ? { video: name.data } : null;
+const STUDIO_STEPS = new Set<StudioStep>(["story", "storyboard", "voices", "videos", "export"]);
+
+export function parseStudioStep(raw: string | undefined): StudioStep {
+  return raw && STUDIO_STEPS.has(raw as StudioStep) ? (raw as StudioStep) : "story";
 }
 
-export const format = ({ video }: Route) => (video ? "#/video/" + encodeURIComponent(video) : "");
-
-function read() {
-  const route = parse(location.hash);
-  if (route) return route;
-  // A bad link is said out loud and removed, so the person is not left on a broken address.
-  history.replaceState(null, "", location.pathname);
-  toast.bad("That link is not valid. Showing your shorts instead.");
-  return HOME;
+export function parseStoryboardParam(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const parsed = storyboardIdSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
 }
 
-let current = read();
-const listeners = new Set<() => void>();
-window.addEventListener("hashchange", () => {
-  current = read();
-  listeners.forEach((l) => l());
-});
+export function parseModelParam(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const parsed = modelIdSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
 
-export const useRoute = () =>
-  useSyncExternalStore(
-    (l) => (listeners.add(l), () => listeners.delete(l)),
-    () => current,
-  );
+export function parseVideoParam(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const parsed = videoName.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
 
-export function go(route: Route) {
-  const hash = format(route);
-  if (hash) location.hash = hash;
-  else {
-    history.pushState(null, "", location.pathname);
-    window.dispatchEvent(new HashChangeEvent("hashchange"));
-  }
+export function viewFromPathname(pathname: string): AppView {
+  if (pathname.startsWith("/models")) return "models";
+  if (pathname.startsWith("/exports") || pathname.startsWith("/library")) return "exports";
+  return "studio";
+}
+
+export function studioPath(step: StudioStep = "story", storyboardId?: string | null): string {
+  const base = step === "story" ? "/studio" : `/studio/${step}`;
+  return storyboardId ? `${base}?storyboard=${encodeURIComponent(storyboardId)}` : base;
+}
+
+export function modelPath(id?: string | null): string {
+  return id ? `/models/${encodeURIComponent(id)}` : "/models";
+}
+
+export function exportPath(video?: string | null): string {
+  return video ? `/exports/${encodeURIComponent(video)}` : "/exports";
 }

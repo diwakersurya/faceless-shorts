@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import time
+import wave
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from faceless_shorts.config import (
@@ -88,6 +89,7 @@ class VideoRenderer:
         speech_mode: str = "narrator",
         other_voice: Optional[str] = None,
         voice_map: Optional[Dict[str, str]] = None,
+        use_video_audio: bool = False,
     ):
         self.language = (language or DEFAULT_LANGUAGE).lower()
 
@@ -122,6 +124,7 @@ class VideoRenderer:
         self.speech_mode = speech_mode if speech_mode in ("narrator", "dialogue") else "narrator"
         self.other_voice = other_voice or None
         self.voice_map = {str(k): str(v) for k, v in (voice_map or {}).items() if v}
+        self.use_video_audio = bool(use_video_audio)
 
         # Quality profile: fps / CRF / x264 preset / audio bitrate / canvas size
         profile = QUALITY_PROFILES.get(quality, QUALITY_PROFILES[DEFAULT_QUALITY])
@@ -152,8 +155,11 @@ class VideoRenderer:
             self.vfx_modes = []
 
         self.tts = TTSEngine(default_voice=self.voice)
+        # Share AI visual cache across project variants (output/.projects/.cache) so identical visual prompts never pay twice.
+        parent_dir = os.path.dirname(os.path.abspath(work_dir))
+        shared_cache = os.path.join(parent_dir, ".cache") if os.path.basename(parent_dir) == ".projects" else os.path.join(work_dir, "cache")
         self.visuals = VisualManager(
-            cache_dir=os.path.join(work_dir, "cache"),
+            cache_dir=shared_cache,
             art_style=self.art_style,
             engine=self.engine,
             width=self.width,
@@ -282,8 +288,39 @@ class VideoRenderer:
 
         return scene_boundaries
 
-    def _fallback_concat(self, video_clips: List[str], output_path: str):
-        """Standard lossless FFmpeg concat demuxer fallback."""
+    def _fallback_concat(
+        self,
+        video_clips: List[str],
+        output_path: str,
+        scene_durations: Optional[List[float]] = None,
+    ):
+        """Exact-duration concat fallback (trims any xfade overlap padding so audio/video stay locked)."""
+        if scene_durations and len(scene_durations) == len(video_clips):
+            inputs = []
+            parts = []
+            for i, (v_file, dur) in enumerate(zip(video_clips, scene_durations)):
+                inputs.extend(["-i", v_file])
+                parts.append(
+                    f"[{i}:v]fps={self.fps},format=yuv420p,settb=AVTB,trim=duration={dur:.4f},setpts=PTS-STARTPTS[v{i}]"
+                )
+            concat_in = "".join(f"[v{i}]" for i in range(len(video_clips)))
+            filter_complex = ";".join(parts) + f";{concat_in}concat=n={len(video_clips)}:v=1:a=0[vout]"
+            subprocess.run(
+                [
+                    self.ffmpeg_bin, "-y",
+                    *inputs,
+                    "-filter_complex", filter_complex,
+                    "-map", "[vout]",
+                    "-c:v", "libx264",
+                    "-preset", self.encoder_preset,
+                    "-crf", str(self.crf),
+                    "-pix_fmt", "yuv420p",
+                    output_path,
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            return
+
         video_concat_list = os.path.join(self.work_dir, "video_concat.txt")
         with open(video_concat_list, "w") as f:
             for v_file in video_clips:
@@ -368,10 +405,8 @@ class VideoRenderer:
     def _synthesize_dialogue(
         self, script: VideoScript
     ) -> Tuple[str, List[WordTimestamp], float, List[Tuple[float, float, float]]]:
-        """Synthesize each scene with its speaking character's voice and concatenate into one continuous WAV."""
-        from faceless_shorts.tts_engine import probe_audio_duration
-
-        scene_audio_paths: List[str] = []
+        """Synthesize each scene with its speaking character's voice and join into one sample-accurate WAV."""
+        norm_wav_paths: List[str] = []
         all_words: List[WordTimestamp] = []
         scene_timings: List[Tuple[float, float, float]] = []
         cursor = 0.0
@@ -394,35 +429,45 @@ class VideoRenderer:
                     voice=fallback_voice,
                     rate=self.speech_rate,
                 )
-            dur = max(probe_audio_duration(res.audio_path), res.duration_sec, 0.6)
-            for w in res.words:
-                all_words.append(WordTimestamp(
-                    word=w.word,
-                    start_sec=w.start_sec + cursor,
-                    end_sec=w.end_sec + cursor,
-                    duration_sec=w.duration_sec,
-                ))
-            scene_timings.append((cursor, cursor + dur, dur))
-            scene_audio_paths.append(res.audio_path)
-            cursor += dur
 
-        master_wav = os.path.join(self.work_dir, "master_dialogue.wav")
-        if len(scene_audio_paths) == 1:
-            shutil.copyfile(scene_audio_paths[0], master_wav)
-        else:
-            print(f"    → Merging {len(scene_audio_paths)} character voice tracks...", flush=True)
-            inputs = []
-            for p in scene_audio_paths:
-                inputs.extend(["-i", p])
-            concat_in = "".join(f"[{i}:a]" for i in range(len(scene_audio_paths)))
+            # Decode to a clean 48kHz stereo PCM WAV so we measure the EXACT sample duration that will be concatenated.
+            norm_wav = os.path.join(self.work_dir, f"dialogue_scene_{i + 1:02d}_pcm.wav")
             subprocess.run(
                 [
-                    self.ffmpeg_bin, "-y", *inputs,
-                    "-filter_complex", f"{concat_in}concat=n={len(scene_audio_paths)}:v=0:a=1[aout]",
-                    "-map", "[aout]", "-ar", "48000", "-ac", "2", master_wav,
+                    self.ffmpeg_bin, "-y", "-i", res.audio_path,
+                    "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", norm_wav,
                 ],
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
+            with wave.open(norm_wav, "rb") as wf:
+                dur = wf.getnframes() / float(wf.getframerate() or 48000)
+
+            for w in res.words:
+                w_start = max(0.0, min(w.start_sec, dur))
+                w_end = max(w_start, min(w.end_sec, dur))
+                all_words.append(WordTimestamp(
+                    word=w.word,
+                    start_sec=w_start + cursor,
+                    end_sec=w_end + cursor,
+                    duration_sec=max(0.01, w_end - w_start),
+                ))
+            scene_timings.append((cursor, cursor + dur, dur))
+            norm_wav_paths.append(norm_wav)
+            cursor += dur
+
+        # Join the exact PCM frames directly so master_dialogue.wav duration == sum(scene_timings) with 0.000s drift.
+        master_wav = os.path.join(self.work_dir, "master_dialogue.wav")
+        if len(norm_wav_paths) == 1:
+            shutil.copyfile(norm_wav_paths[0], master_wav)
+        else:
+            print(f"    → Merging {len(norm_wav_paths)} character voice tracks...", flush=True)
+            with wave.open(master_wav, "wb") as out_wf:
+                out_wf.setnchannels(2)
+                out_wf.setsampwidth(2)
+                out_wf.setframerate(48000)
+                for p in norm_wav_paths:
+                    with wave.open(p, "rb") as in_wf:
+                        out_wf.writeframes(in_wf.readframes(in_wf.getnframes()))
         return master_wav, all_words, cursor, scene_timings
 
     def _scene_models(self, scene) -> List[Model]:
@@ -435,17 +480,42 @@ class VideoRenderer:
             print(f"    [!] Scene {scene.index}: {e} The scene is made without them.")
             return []
 
+    def _voice_inputs(self, script: VideoScript) -> Dict[str, object]:
+        return {
+            "language": self.language,
+            "tts_engine": self.tts_engine,
+            "speech_mode": self.speech_mode,
+            "voice": self.voice,
+            "other_voice": self.other_voice or "",
+            "voice_map": self.voice_map,
+            "speech_rate": self.speech_rate,
+            "voice_style": self.voice_style,
+            "scenes": [
+                {"speaker": (sc.speaker or "").strip(), "voice": sc.voice or "", "text": (sc.text or "").strip()}
+                for sc in script.scenes
+            ],
+        }
+
+    def _voice_fingerprint(self, script: VideoScript) -> str:
+        """Hash voiceover inputs so changing language/dialogue/voices auto-invalidates stale voiceover while keeping visuals."""
+        payload = self._voice_inputs(script)
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
     def _save_voice_meta(
         self,
         audio_path: str,
         duration_sec: float,
         words: List[WordTimestamp],
         scene_timings: List[Tuple[float, float, float]],
+        voice_fingerprint: Optional[str] = None,
+        voice_inputs: Optional[Dict[str, object]] = None,
     ) -> None:
         meta_path = os.path.join(self.work_dir, "voice_meta.json")
         payload = {
             "audio_path": os.path.basename(audio_path),
             "duration_sec": round(float(duration_sec), 4),
+            "voice_fingerprint": voice_fingerprint,
+            "voice_inputs": voice_inputs,
             "scene_timings": [[round(a, 4), round(b, 4), round(c, 4)] for a, b, c in scene_timings],
             "words": [
                 {"word": w.word, "start_sec": w.start_sec, "end_sec": w.end_sec, "duration_sec": w.duration_sec}
@@ -456,7 +526,7 @@ class VideoRenderer:
             json.dump(payload, f, ensure_ascii=False)
 
     def _load_voice_meta(
-        self, n_scenes: int
+        self, n_scenes: int, expected_fingerprint: Optional[str] = None
     ) -> Optional[Tuple[str, List[WordTimestamp], float, List[Tuple[float, float, float]]]]:
         meta_path = os.path.join(self.work_dir, "voice_meta.json")
         if not os.path.exists(meta_path):
@@ -464,6 +534,9 @@ class VideoRenderer:
         try:
             with open(meta_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            saved_fp = data.get("voice_fingerprint")
+            if expected_fingerprint and saved_fp and saved_fp != expected_fingerprint:
+                return None
             audio_file = os.path.join(self.work_dir, str(data.get("audio_path") or ""))
             timings = data.get("scene_timings") or []
             if not os.path.exists(audio_file) or len(timings) != n_scenes:
@@ -482,6 +555,36 @@ class VideoRenderer:
         except Exception:
             return None
 
+    def _scene_visual_inputs(
+        self,
+        scene,
+        visual_style: str,
+        scene_video_engine: str,
+        models: Sequence[Model],
+    ) -> Dict[str, object]:
+        payload: Dict[str, object] = {
+            "visual_style": (visual_style or "").strip(),
+            "visual_prompt": (scene.visual_prompt or "").strip(),
+            "art_style": self.art_style,
+            "image_engine": self.engine,
+            "video_engine": scene_video_engine,
+            "seed": scene.seed,
+            "media_path": getattr(scene, "media_path", None) or "",
+            "models": [
+                {"id": m.id, "photo": m.photo_hash(), "description": m.description, "style": m.style}
+                for m in models
+            ],
+            "width": self.width,
+            "height": self.height,
+        }
+        if scene_video_engine == "stickman":
+            payload["text"] = (scene.text or "").strip()
+            payload["stick"] = scene.stick or {}
+            payload["headline"] = scene.headline or ""
+            payload["speaker"] = scene.speaker or ""
+            payload["speech_mode"] = self.speech_mode
+        return payload
+
     def _scene_visual_fingerprint(
         self,
         scene,
@@ -494,26 +597,266 @@ class VideoRenderer:
         (e.g. English -> Hindi) reuses existing images/AI clips instead of regenerating them.
         Stickman clips include spoken text/speaker because mouth lip-sync & headlines depend on them.
         """
-        payload: Dict[str, object] = {
-            "visual_style": (visual_style or "").strip(),
-            "visual_prompt": (scene.visual_prompt or "").strip(),
-            "art_style": self.art_style,
-            "image_engine": self.engine,
-            "video_engine": scene_video_engine,
-            "seed": scene.seed,
-            "media_path": getattr(scene, "media_path", None) or "",
-            "models": [m.id for m in models],
-            "width": self.width,
-            "height": self.height,
-        }
-        if scene_video_engine == "stickman":
-            payload["text"] = (scene.text or "").strip()
-            payload["stick"] = scene.stick or {}
-            payload["headline"] = scene.headline or ""
-            payload["speaker"] = scene.speaker or ""
-            payload["speech_mode"] = self.speech_mode
+        payload = self._scene_visual_inputs(scene, visual_style, scene_video_engine, models)
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:16]
+
+    def _legacy_scene_visual_fingerprint(
+        self,
+        scene,
+        visual_style: str,
+        scene_video_engine: str,
+        models: Sequence[Model],
+    ) -> str:
+        """Backward-compatible fingerprint for manifests created before model photo hashes were stored."""
+        payload = dict(self._scene_visual_inputs(scene, visual_style, scene_video_engine, models))
+        payload["models"] = [m.id for m in models]
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
+
+    @staticmethod
+    def _visual_manifest_matches(prev_entry: Optional[Dict], fp: str, legacy_fp: str) -> bool:
+        if prev_entry is None:
+            return True
+        saved_fp = prev_entry.get("fingerprint")
+        if saved_fp == fp:
+            return True
+        # Older manifests (without "inputs") hashed only model ids; accept them so tool upgrades never re-bill clips.
+        if "inputs" not in prev_entry and saved_fp == legacy_fp:
+            return True
+        return False
+
+    @staticmethod
+    def _diff_voice_reason(prev: Optional[Dict], cur: Dict) -> str:
+        if not isinstance(prev, dict):
+            return "Voice settings or dialogue changed since the last voiceover"
+        reasons: List[str] = []
+        if prev.get("language") != cur.get("language"):
+            reasons.append(f"language changed ({prev.get('language')} → {cur.get('language')})")
+        if prev.get("tts_engine") != cur.get("tts_engine"):
+            reasons.append(f"voice provider changed ({prev.get('tts_engine')} → {cur.get('tts_engine')})")
+        if prev.get("speech_mode") != cur.get("speech_mode"):
+            reasons.append(f"speech mode changed ({prev.get('speech_mode')} → {cur.get('speech_mode')})")
+        if prev.get("voice") != cur.get("voice") or prev.get("voice_map") != cur.get("voice_map") or prev.get("other_voice") != cur.get("other_voice"):
+            reasons.append("character voice assignment changed")
+        if prev.get("speech_rate") != cur.get("speech_rate") or prev.get("voice_style") != cur.get("voice_style"):
+            reasons.append("speech rate or style changed")
+        if prev.get("scenes") != cur.get("scenes"):
+            reasons.append("dialogue or speaker lines changed")
+        if not reasons:
+            return "Voice settings or dialogue changed since the last voiceover"
+        text = "; ".join(reasons)
+        return text[0].upper() + text[1:]
+
+    @staticmethod
+    def _diff_visual_reason(prev: Optional[Dict], cur: Dict) -> str:
+        if not isinstance(prev, dict):
+            return "Visual prompt or settings changed since last render"
+        reasons: List[str] = []
+        if prev.get("video_engine") != cur.get("video_engine"):
+            reasons.append(f"video engine changed ({prev.get('video_engine')} → {cur.get('video_engine')})")
+        if prev.get("image_engine") != cur.get("image_engine"):
+            reasons.append(f"image engine changed ({prev.get('image_engine')} → {cur.get('image_engine')})")
+        if prev.get("visual_style") != cur.get("visual_style"):
+            reasons.append("visual style guide changed")
+        if prev.get("visual_prompt") != cur.get("visual_prompt"):
+            reasons.append("scene visual prompt changed")
+        if prev.get("art_style") != cur.get("art_style"):
+            reasons.append(f"art style changed ({prev.get('art_style')} → {cur.get('art_style')})")
+        if prev.get("models") != cur.get("models"):
+            reasons.append("featured model or portrait updated")
+        if prev.get("media_path") != cur.get("media_path"):
+            reasons.append("custom clip/image changed")
+        if prev.get("width") != cur.get("width") or prev.get("height") != cur.get("height"):
+            reasons.append("quality / resolution changed")
+        if prev.get("seed") != cur.get("seed"):
+            reasons.append("scene seed changed")
+        if cur.get("video_engine") == "stickman" and any(
+            prev.get(k) != cur.get(k) for k in ("text", "stick", "headline", "speaker", "speech_mode")
+        ):
+            reasons.append("stickman dialogue or action changed")
+        if not reasons:
+            return "Visual prompt or settings changed since last render"
+        text = "; ".join(reasons)
+        return text[0].upper() + text[1:]
+
+    def plan_render(
+        self,
+        script: VideoScript,
+        reuse_voiceover: bool = True,
+        reuse_visuals: bool = True,
+        regenerate_scenes: Optional[Set[int]] = None,
+        force_reuse_visuals: bool = False,
+    ) -> Dict[str, object]:
+        """Dry-run inspection: report what will be reused vs regenerated and why, with zero AI/render calls."""
+        n_scenes = len(script.scenes)
+        regen_set = set(regenerate_scenes or ())
+
+        # --- Voiceover plan ---
+        voice_inputs = self._voice_inputs(script)
+        voice_fp = self._voice_fingerprint(script)
+        meta_path = os.path.join(self.work_dir, "voice_meta.json")
+        saved_voice_meta = None
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    saved_voice_meta = json.load(f)
+            except Exception:
+                saved_voice_meta = None
+
+        voice_timings = None
+        if self.use_video_audio:
+            voice_plan = {
+                "action": "reuse",
+                "reason": "Using video clips' built-in audio (separate TTS skipped)",
+            }
+            _, _, voice_timings = self._timings_from_video_clips(script, None)
+        elif not reuse_voiceover:
+            voice_plan = {"action": "regenerate", "reason": "Fresh voiceover generation requested"}
+        elif not saved_voice_meta:
+            voice_plan = {"action": "regenerate", "reason": "No voiceover generated in this project yet"}
+        else:
+            audio_file = os.path.join(self.work_dir, str(saved_voice_meta.get("audio_path") or ""))
+            timings = saved_voice_meta.get("scene_timings") or []
+            saved_fp = saved_voice_meta.get("voice_fingerprint")
+            if not os.path.exists(audio_file):
+                voice_plan = {"action": "regenerate", "reason": "Saved voiceover audio file is missing"}
+            elif len(timings) != n_scenes:
+                voice_plan = {"action": "regenerate", "reason": f"Scene count changed ({len(timings)} → {n_scenes})"}
+            elif saved_fp and saved_fp != voice_fp:
+                voice_plan = {
+                    "action": "regenerate",
+                    "reason": self._diff_voice_reason(saved_voice_meta.get("voice_inputs"), voice_inputs),
+                }
+            else:
+                voice_plan = {
+                    "action": "reuse",
+                    "reason": "Existing voiceover matches current language, voices, and dialogue",
+                }
+                voice_timings = [(float(a), float(b), float(c)) for a, b, c in timings]
+
+        # --- Per-scene visual plan ---
+        trans_cfg = TRANSITIONS.get(self.transition, TRANSITIONS["flash"])
+        trans_name = trans_cfg.get("xfade_name")
+        min_scene_dur = min((t[2] for t in voice_timings), default=1.0) if voice_timings else 1.0
+        trans_dur = min(float(trans_cfg.get("duration", 0.0)), max(0.0, min_scene_dur * 0.45))
+        use_xfade = bool(trans_name and trans_dur >= 0.05 and n_scenes > 1)
+
+        def target_dur_for(idx: int) -> Optional[float]:
+            if voice_timings is None:
+                return None
+            return voice_timings[idx][2] + (trans_dur if (use_xfade and idx < n_scenes - 1) else 0.0)
+
+        prev_manifest = self._load_visual_manifest()
+        motion_rotation = SCENE_MOTIONS
+        scene_plans: List[Dict[str, object]] = []
+        counts = {"reuse": 0, "retime": 0, "reanimate": 0, "regenerate": 0}
+        paid_regenerate = 0
+        existing_clips_replaced = 0
+
+        for i, scene in enumerate(script.scenes):
+            scene_num = i + 1
+            scene_ve = (getattr(scene, "video_engine", None) or self.video_engine or "none").lower()
+            models = self._scene_models(scene)
+            cur_inputs = self._scene_visual_inputs(scene, script.visual_style, scene_ve, models)
+            fp = self._scene_visual_fingerprint(scene, script.visual_style, scene_ve, models)
+            legacy_fp = self._legacy_scene_visual_fingerprint(scene, script.visual_style, scene_ve, models)
+            motion = scene.motion or motion_rotation[i % len(motion_rotation)]
+            clip_path = os.path.join(self.work_dir, f"clip_scene_{scene_num:02d}.mp4")
+            img_path = os.path.join(self.work_dir, f"image_scene_{scene_num:02d}.jpg")
+            prev_entry = prev_manifest.get(str(scene_num))
+            has_clip = os.path.exists(clip_path)
+            has_img = os.path.exists(img_path)
+            has_custom_media = bool(getattr(scene, "media_path", None))
+            visual_matches = force_reuse_visuals or self._visual_manifest_matches(prev_entry, fp, legacy_fp)
+            is_paid_engine = (not has_custom_media) and (
+                (scene_ve in ("gemini", "heygen")) or (scene_ve == "none" and self.engine == "gemini")
+            )
+
+            if scene_ve == "manual":
+                target_dur = target_dur_for(i)
+                prev_dur = float(prev_entry["duration"]) if (prev_entry and "duration" in prev_entry) else None
+                dur_ok = (target_dur is not None and prev_dur is not None and abs(prev_dur - target_dur) <= 0.05)
+                if (reuse_visuals or force_reuse_visuals) and scene_num not in regen_set and has_clip and visual_matches:
+                    if dur_ok and voice_plan["action"] == "reuse":
+                        action, reason = "reuse", "Uploaded clip already fitted to this scene ($0)"
+                    else:
+                        action, reason = "retime", "Will re-time your uploaded clip locally ($0)"
+                elif has_custom_media:
+                    action, reason = "retime", "Will fit your uploaded clip locally to scene duration ($0)"
+                else:
+                    action, reason = "regenerate", f"Waiting for your clip — generate in Gemini Web / Flow and attach to Scene {scene_num} ($0 API)"
+            elif scene_num in regen_set:
+                action, reason = "regenerate", "Marked for manual regeneration"
+            elif not reuse_visuals and not force_reuse_visuals:
+                action, reason = "regenerate", "Full visual regeneration requested"
+            elif not has_clip and not (scene_ve == "none" and has_img):
+                action, reason = "regenerate", "No existing clip or image in this project yet"
+            elif not visual_matches:
+                action = "regenerate"
+                reason = self._diff_visual_reason(prev_entry.get("inputs") if prev_entry else None, cur_inputs)
+            else:
+                target_dur = target_dur_for(i)
+                prev_dur = float(prev_entry["duration"]) if (prev_entry and "duration" in prev_entry) else None
+                dur_ok = (target_dur is not None and prev_dur is not None and abs(prev_dur - target_dur) <= 0.05)
+                motion_ok = (prev_entry is None) or (prev_entry.get("motion") == motion)
+
+                if scene_ve == "none":
+                    if has_clip and dur_ok and motion_ok and voice_plan["action"] == "reuse":
+                        action, reason = "reuse", "Existing clip matches current scene"
+                    elif has_img:
+                        why = "New voiceover duration or camera movement" if (voice_plan["action"] == "regenerate" or not dur_ok or not motion_ok) else "Missing rendered clip"
+                        action, reason = "reanimate", f"{why} — will reuse scene image and re-run Ken Burns locally"
+                    elif force_reuse_visuals and has_clip:
+                        action, reason = "retime", "Force-reusing existing clip locally (no AI cost)"
+                    else:
+                        action, reason = "regenerate", "No existing scene image found"
+                elif scene_ve in ("gemini", "heygen", "stock"):
+                    if has_clip and dur_ok and voice_plan["action"] == "reuse":
+                        action, reason = "reuse", "Existing video clip matches current scene"
+                    elif has_clip:
+                        action = "retime"
+                        reason = (
+                            "Force-reusing existing clip and re-timing locally (no AI cost)"
+                            if force_reuse_visuals
+                            else "Voiceover will change duration — will reuse existing clip and re-time locally (no AI cost)"
+                            if voice_plan["action"] == "regenerate"
+                            else f"Duration changed ({prev_dur:.2f}s → {target_dur:.2f}s) — will re-time existing clip locally (no AI cost)"
+                            if (prev_dur is not None and target_dur is not None)
+                            else "Will reuse existing video clip and re-time locally (no AI cost)"
+                        )
+                    else:
+                        action, reason = "regenerate", "No existing clip in this project yet"
+                else:  # stickman
+                    if has_clip and dur_ok and voice_plan["action"] == "reuse":
+                        action, reason = "reuse", "Existing stickman clip matches current scene"
+                    else:
+                        action, reason = "regenerate", "Voiceover timing changed — will re-render stickman clip locally"
+
+            counts[action] += 1
+            will_bill = action == "regenerate" and is_paid_engine
+            if will_bill:
+                paid_regenerate += 1
+            if action == "regenerate" and has_clip:
+                existing_clips_replaced += 1
+            scene_plans.append({
+                "index": scene_num,
+                "engine": scene_ve if scene_ve != "none" else self.engine,
+                "action": action,
+                "reason": reason,
+                "paid": will_bill,
+                "hasExistingClip": has_clip,
+            })
+
+        return {
+            "voice": voice_plan,
+            "scenes": scene_plans,
+            "summary": {
+                **counts,
+                "paidRegenerate": paid_regenerate,
+                "existingClipsReplaced": existing_clips_replaced,
+            },
+        }
 
     def _load_visual_manifest(self) -> Dict[str, Dict]:
         path = os.path.join(self.work_dir, "visual_manifest.json")
@@ -531,6 +874,93 @@ class VideoRenderer:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=2)
 
+    def _timings_from_video_clips(
+        self,
+        script: VideoScript,
+        custom_images_dir: Optional[str],
+    ) -> Tuple[List[WordTimestamp], float, List[Tuple[float, float, float]]]:
+        """Compute scene durations & evenly-paced word timings from existing scene clips (when using video model audio)."""
+        from faceless_shorts.tts_engine import probe_audio_duration
+
+        scene_timings: List[Tuple[float, float, float]] = []
+        all_words: List[WordTimestamp] = []
+        cursor = 0.0
+        for i, scene in enumerate(script.scenes):
+            dur = None
+            custom_clip = self._find_custom_scene_video(script, i, custom_images_dir)
+            clip_path = os.path.join(self.work_dir, f"clip_scene_{i+1:02d}.mp4")
+            probe_src = custom_clip or (clip_path if os.path.exists(clip_path) else None)
+            if probe_src:
+                probed = probe_audio_duration(probe_src)
+                if probed and probed > 0.2 and probed != 15.0:
+                    dur = float(probed)
+            if dur is None:
+                dur = float(scene.duration_estimate or 6.0)
+            dur = max(1.0, dur)
+            start = cursor
+            end = cursor + dur
+            scene_timings.append((start, end, dur))
+            tokens = [w for w in (scene.text or "").split() if w]
+            if tokens:
+                step = dur / len(tokens)
+                for idx, tok in enumerate(tokens):
+                    w_start = start + idx * step
+                    w_end = min(end, w_start + step)
+                    all_words.append(
+                        WordTimestamp(word=tok, start_sec=w_start, end_sec=w_end, duration_sec=max(0.05, w_end - w_start))
+                    )
+            cursor = end
+        return all_words, max(cursor, 1.0), scene_timings
+
+    def _extract_stitched_video_audio(
+        self,
+        scene_video_clips: List[str],
+        scene_timings: List[Tuple[float, float, float]],
+        use_xfade: bool,
+        trans_dur: float,
+        output_wav: str,
+    ) -> str:
+        """Stitch/crossfade the native audio tracks of all scene clips into a single master WAV."""
+        inputs: List[str] = []
+        filters: List[str] = []
+        for idx, clip in enumerate(scene_video_clips):
+            dur = scene_timings[idx][2] + (trans_dur if (use_xfade and idx < len(scene_video_clips) - 1) else 0.0)
+            if self.visuals._has_audio_stream(clip):
+                inputs.extend(["-i", clip])
+                filters.append(f"[{idx}:a]aresample=44100,aformat=channel_layouts=stereo,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS[ain{idx}]")
+            else:
+                inputs.extend(["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
+                filters.append(f"[{idx}:a]asetpts=PTS-STARTPTS[ain{idx}]")
+
+        if len(scene_video_clips) == 1:
+            filter_complex = filters[0].replace("[ain0]", "[outa]")
+            out_label = "outa"
+        elif use_xfade and trans_dur >= 0.05:
+            cur = "ain0"
+            for i in range(1, len(scene_video_clips)):
+                nxt = f"ain{i}"
+                lbl = f"a0{i}" if i < len(scene_video_clips) - 1 else "outa"
+                filters.append(f"[{cur}][{nxt}]acrossfade=d={trans_dur:.3f}:c1=tri:c2=tri[{lbl}]")
+                cur = lbl
+            filter_complex = ";".join(filters)
+            out_label = "outa"
+        else:
+            concat_in = "".join(f"[ain{i}]" for i in range(len(scene_video_clips)))
+            filters.append(f"{concat_in}concat=n={len(scene_video_clips)}:v=0:a=1[outa]")
+            filter_complex = ";".join(filters)
+            out_label = "outa"
+
+        cmd = [
+            self.ffmpeg_bin, "-y",
+            *inputs,
+            "-filter_complex", filter_complex,
+            "-map", f"[{out_label}]",
+            "-ar", "44100", "-ac", "2",
+            output_wav,
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return output_wav
+
     def render(
         self,
         script: VideoScript,
@@ -543,6 +973,7 @@ class VideoRenderer:
         regenerate_scenes: Optional[Set[int]] = None,
         reuse_voiceover: bool = False,
         stop_after: Optional[str] = None,
+        force_reuse_visuals: bool = False,
     ) -> str:
         """
         Execute full end-to-end automated production pipeline (or stop after 'voice' / 'visuals'
@@ -557,9 +988,21 @@ class VideoRenderer:
         n_scenes = len(script.scenes)
         full_text = " ".join(scene.text for scene in script.scenes)
         master_voice_path = os.path.join(self.work_dir, "master_voice.mp3")
+        voice_inputs = self._voice_inputs(script)
+        voice_fp = self._voice_fingerprint(script)
 
-        reused_voice = self._load_voice_meta(n_scenes) if (reuse_voiceover and stop_after != "voice") else None
-        if reused_voice is not None:
+        reused_voice = (
+            self._load_voice_meta(n_scenes, expected_fingerprint=voice_fp)
+            if (reuse_voiceover and stop_after != "voice")
+            else None
+        )
+        if self.use_video_audio:
+            print("\n🚀 [1/5] Using video clips' built-in audio (skipping separate TTS)...")
+            all_words, total_duration, scene_timings = self._timings_from_video_clips(script, custom_images_dir)
+            if stop_after == "voice":
+                print("    ✓ Separate voiceover skipped (Use Video Audio is ON)")
+                return self.work_dir
+        elif reused_voice is not None:
             master_voice_path, all_words, total_duration, scene_timings = reused_voice
             print(f"\n🚀 [1/5] Reusing generated voiceover ({total_duration:.2f}s, {len(all_words)} words)...")
         elif custom_voiceover and os.path.exists(custom_voiceover):
@@ -574,11 +1017,11 @@ class VideoRenderer:
             all_words = audio_res.words
             total_duration = audio_res.duration_sec
             scene_timings = self._map_words_to_scenes(script.scenes, all_words, total_duration)
-            self._save_voice_meta(master_voice_path, total_duration, all_words, scene_timings)
+            self._save_voice_meta(master_voice_path, total_duration, all_words, scene_timings, voice_fingerprint=voice_fp, voice_inputs=voice_inputs)
         elif self.speech_mode == "dialogue" or len(set(self.voice_map.values())) > 1 or any(sc.voice for sc in script.scenes):
             print(f"\n🚀 [1/5] Synthesizing multi-character voices ({n_scenes} scenes)...")
             master_voice_path, all_words, total_duration, scene_timings = self._synthesize_dialogue(script)
-            self._save_voice_meta(master_voice_path, total_duration, all_words, scene_timings)
+            self._save_voice_meta(master_voice_path, total_duration, all_words, scene_timings, voice_fingerprint=voice_fp, voice_inputs=voice_inputs)
         else:
             print(f"\n🚀 [1/5] Synthesizing continuous neural voiceover ({self.voice}, language={self.language})...")
             audio_res = None
@@ -604,18 +1047,19 @@ class VideoRenderer:
             all_words = audio_res.words
             total_duration = audio_res.duration_sec
             scene_timings = self._map_words_to_scenes(script.scenes, all_words, total_duration)
-            self._save_voice_meta(master_voice_path, total_duration, all_words, scene_timings)
+            self._save_voice_meta(master_voice_path, total_duration, all_words, scene_timings, voice_fingerprint=voice_fp, voice_inputs=voice_inputs)
 
         print(f"    ✓ Spoken duration: {total_duration:.2f}s | Extracted words: {len(all_words)}")
         if stop_after == "voice":
             print(f"\n✨ Voiceover stage complete in {time.time() - start_time:.1f}s!")
             return master_voice_path
 
-        # Transition configuration
+        # Transition configuration (clamp transition duration so very short dialogue lines never break xfade)
         trans_cfg = TRANSITIONS.get(self.transition, TRANSITIONS["flash"])
         trans_name = trans_cfg.get("xfade_name")
-        trans_dur = trans_cfg.get("duration", 0.0)
-        use_xfade = bool(trans_name and trans_dur > 0 and n_scenes > 1)
+        min_scene_dur = min((t[2] for t in scene_timings), default=1.0)
+        trans_dur = min(float(trans_cfg.get("duration", 0.0)), max(0.0, min_scene_dur * 0.45))
+        use_xfade = bool(trans_name and trans_dur >= 0.05 and n_scenes > 1)
 
         print(
             f"\n🎨 [2/5] Producing visuals | style='{self.art_style}' | engine='{self.engine}' | "
@@ -659,11 +1103,22 @@ class VideoRenderer:
             if script.visual_style:
                 parts.append(f"Consistent reel visual style: {script.visual_style.strip()}")
             parts.append(sc.visual_prompt.strip() or sc.text.strip())
-            if self.speech_mode == "dialogue":
-                who = (sc.speaker or "the character").strip()
-                spoken_line = sc.text.strip()[:140]
+            speaker = (sc.speaker or "").strip()
+            is_character_speaking = (self.speech_mode == "dialogue") or (bool(speaker) and speaker.lower() != "narrator")
+            if self.use_video_audio and sc.text.strip():
+                if is_character_speaking:
+                    who = speaker or "the character"
+                    parts.append(
+                        f'ON-CAMERA CHARACTER DIALOGUE (NO off-screen narrator): {who} speaks directly on camera with expressive face and natural lip-sync, saying: "{sc.text.strip()}". Only {who} speaks on screen with matching ambient sound'
+                    )
+                else:
+                    parts.append(
+                        f'Voiceover narration: "{sc.text.strip()}". Include natural ambient sound'
+                    )
+            elif is_character_speaking:
+                who = speaker or "the character"
                 parts.append(
-                    f"The speaking character ({who}) is visibly talking on camera with expressive face and natural lip movement saying: \"{spoken_line}\""
+                    f"The speaking character ({who}) is visibly talking on camera with expressive face and natural lip movement (NO off-screen narrator)"
                 )
             if scene_idx > 0:
                 prev_hint = (script.scenes[scene_idx - 1].visual_prompt or script.scenes[scene_idx - 1].text)[:90].strip()
@@ -684,32 +1139,57 @@ class VideoRenderer:
             target_dur = clip_duration(i)
             motion = scene.motion or motion_rotation[i % len(motion_rotation)]
             fp = self._scene_visual_fingerprint(scene, script.visual_style, scene_ve, scene_models[i])
+            legacy_fp = self._legacy_scene_visual_fingerprint(scene, script.visual_style, scene_ve, scene_models[i])
             scene_fingerprints.append(fp)
 
             prev_entry = prev_manifest.get(str(scene_num))
-            visual_ok = (prev_entry is None) or (prev_entry.get("fingerprint") == fp)
-            dur_ok = (prev_entry is None) or (abs(float(prev_entry.get("duration", target_dur)) - target_dur) <= 0.15)
+            visual_ok = force_reuse_visuals or self._visual_manifest_matches(prev_entry, fp, legacy_fp)
+            # Probe real clip duration if manifest is missing (e.g. cloned from an older project) so Hindi/English re-timing always locks cleanly.
+            actual_clip_dur = None
+            if prev_entry is not None and "duration" in prev_entry:
+                actual_clip_dur = float(prev_entry["duration"])
+            elif os.path.exists(clip_path):
+                from faceless_shorts.tts_engine import probe_audio_duration
+                probed = probe_audio_duration(clip_path)
+                if probed > 0 and probed != 15.0:
+                    actual_clip_dur = probed
+            dur_ok = (actual_clip_dur is not None) and (abs(actual_clip_dur - target_dur) <= 0.05)
             motion_ok = (prev_entry is None) or (prev_entry.get("motion") == motion)
             scene_unchanged.append(visual_ok)
 
-            if reuse_visuals and scene_num not in regen_set and visual_ok and os.path.exists(clip_path):
+            if (reuse_visuals or force_reuse_visuals) and scene_num not in regen_set and visual_ok and os.path.exists(clip_path):
                 if scene_ve == "none":
                     if dur_ok and motion_ok:
                         print(f"    → Scene {scene_num}/{n_scenes}: Reusing existing clip", flush=True)
                         ai_video_clips[i] = clip_path
                         continue
+                    if force_reuse_visuals and not os.path.exists(os.path.join(self.work_dir, f"image_scene_{scene_num:02d}.jpg")):
+                        tmp_src = os.path.join(self.work_dir, f"_retime_scene_{scene_num:02d}.mp4")
+                        shutil.copyfile(clip_path, tmp_src)
+                        fitted = self.visuals.fit_custom_video_clip(
+                            tmp_src, clip_path, target_dur, fps=self.fps, width=self.width, height=self.height,
+                            apply_grade=False, keep_audio=self.use_video_audio,
+                        )
+                        try:
+                            os.remove(tmp_src)
+                        except OSError:
+                            pass
+                        if fitted:
+                            ai_video_clips[i] = clip_path
+                            continue
                     # Duration or motion changed (e.g. translated to another language): reuse the image and only re-run fast Ken Burns.
                 elif dur_ok:
                     print(f"    → Scene {scene_num}/{n_scenes}: Reusing existing clip", flush=True)
                     ai_video_clips[i] = clip_path
                     continue
-                elif scene_ve in ("gemini", "stock"):
-                    # Reuse the expensive AI/stock video clip and only re-fit its duration locally for the new voiceover!
+                elif scene_ve in ("gemini", "heygen", "stock", "manual"):
+                    # Reuse the expensive AI/stock/manual video clip and only re-fit its duration locally for the new voiceover!
                     tmp_src = os.path.join(self.work_dir, f"_retime_scene_{i+1:02d}.mp4")
                     shutil.copyfile(clip_path, tmp_src)
                     print(f"    → Scene {scene_num}/{n_scenes}: Reusing clip & fitting to new duration ({target_dur:.2f}s)...", flush=True)
                     fitted = self.visuals.fit_custom_video_clip(
-                        tmp_src, clip_path, target_dur, fps=self.fps, width=self.width, height=self.height
+                        tmp_src, clip_path, target_dur, fps=self.fps, width=self.width, height=self.height,
+                        apply_grade=False, keep_audio=self.use_video_audio,
                     )
                     try:
                         os.remove(tmp_src)
@@ -723,13 +1203,24 @@ class VideoRenderer:
             if custom_clip:
                 print(f"    → Scene {scene_num}/{n_scenes}: Fitting custom video clip ({os.path.basename(custom_clip)})...")
                 if self.visuals.fit_custom_video_clip(
-                    custom_clip, clip_path, target_dur, fps=self.fps, width=self.width, height=self.height
+                    custom_clip, clip_path, target_dur, fps=self.fps, width=self.width, height=self.height,
+                    keep_audio=self.use_video_audio,
                 ):
                     ai_video_clips[i] = clip_path
                     continue
 
             if scene_ve == "none":
                 continue
+
+            if scene_ve == "manual":
+                img_exts = (".jpg", ".jpeg", ".png", ".webp")
+                if scene.media_path and os.path.exists(scene.media_path) and scene.media_path.lower().endswith(img_exts):
+                    # Let the image + Ken Burns stage animate the uploaded still image at $0.
+                    continue
+                raise RuntimeError(
+                    f"Scene {scene_num} is set to Manual (Gemini Web / Flow) mode, but no clip or image is attached yet. "
+                    f"Generate it in Gemini Web / Flow using your subscription, attach the file to Scene {scene_num}, and export again."
+                )
 
             if scene_ve == "stickman":
                 print(f"    → Scene {scene_num}/{n_scenes}: Generating stickman clip ({clip_duration(i):.2f}s)...", flush=True)
@@ -777,8 +1268,20 @@ class VideoRenderer:
             start_image = None
             full_scene_prompt = connected_prompt(i)
             if scene_ve == "gemini" and scene_models[i]:
-                print(f"    → Scene {scene_num}/{n_scenes}: Making its opening picture with your models ({self.engine})...")
-                start_image = self.visuals.generate_ai_image(
+                opener_visuals = (
+                    self.visuals
+                    if self.engine == "gemini"
+                    else VisualManager(
+                        cache_dir=self.visuals.cache_dir,
+                        art_style=self.art_style,
+                        engine="gemini",
+                        width=self.width,
+                        height=self.height,
+                        fps=self.fps,
+                    )
+                )
+                print(f"    → Scene {scene_num}/{n_scenes}: Making its opening picture with your models ({opener_visuals.engine})...")
+                start_image = opener_visuals.generate_ai_image(
                     full_scene_prompt, os.path.join(self.work_dir, f"opening_scene_{i+1:02d}.jpg"),
                     seed=scene.seed, models=scene_models[i], fallback=False,
                 )
@@ -796,6 +1299,7 @@ class VideoRenderer:
                 engine=scene_ve,
                 models=scene_models[i],
                 start_image=start_image,
+                keep_audio=self.use_video_audio,
             ):
                 ai_video_clips[i] = clip_path
             else:
@@ -875,6 +1379,7 @@ class VideoRenderer:
         for i, scene in enumerate(script.scenes):
             next_manifest[str(i + 1)] = {
                 "fingerprint": scene_fingerprints[i],
+                "inputs": self._scene_visual_inputs(scene, script.visual_style, effective_engines[i], scene_models[i]),
                 "duration": round(clip_duration(i), 3),
                 "motion": scene.motion or motion_rotation[i % len(motion_rotation)],
                 "video_engine": effective_engines[i],
@@ -885,29 +1390,44 @@ class VideoRenderer:
             print(f"\n✨ Visuals stage complete ({len(scene_video_clips)} scenes) in {time.time() - start_time:.1f}s!")
             return scene_video_clips[-1] if scene_video_clips else self.work_dir
 
+        if self.use_video_audio:
+            print("    → Extracting & syncing native audio tracks from scene clips...", flush=True)
+            master_voice_path = self._extract_stitched_video_audio(
+                scene_video_clips=scene_video_clips,
+                scene_timings=scene_timings,
+                use_xfade=use_xfade,
+                trans_dur=trans_dur,
+                output_wav=os.path.join(self.work_dir, "master_video_audio.wav"),
+            )
+
         # Assemble video scenes with transition
         raw_video_path = os.path.join(self.work_dir, "raw_video.mp4")
+        exact_scene_durs = [t[2] for t in scene_timings]
         if use_xfade:
-            print(f"    → Applying '{trans_cfg['name']}' ({trans_dur}s) across {n_scenes} scene cuts...")
+            print(f"    → Applying '{trans_cfg['name']}' ({trans_dur:.2f}s) across {n_scenes} scene cuts...", flush=True)
             try:
                 filters = []
-                current_input = "0:v"
-                current_offset = 0.0
                 inputs = []
-                for clip in scene_video_clips:
+                for idx, clip in enumerate(scene_video_clips):
                     inputs.extend(["-i", clip])
+                    # Normalize fps, format, and timebase so xfade never fails when mixing engines (stickman/Gemini/Ken Burns).
+                    filters.append(
+                        f"[{idx}:v]fps={self.fps},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[vin{idx}]"
+                    )
+                current_input = "vin0"
+                current_offset = 0.0
                 for i in range(1, len(scene_video_clips)):
                     current_offset += scene_timings[i - 1][2]
-                    next_input = f"{i}:v"
+                    next_input = f"vin{i}"
                     out_label = f"v0{i}" if i < len(scene_video_clips) - 1 else "outv"
                     filters.append(
-                        f"[{current_input}][{next_input}]xfade=transition={trans_name}:duration={trans_dur}:offset={current_offset:.3f}[{out_label}]"
+                        f"[{current_input}][{next_input}]xfade=transition={trans_name}:duration={trans_dur:.3f}:offset={current_offset:.3f}[{out_label}]"
                     )
                     current_input = out_label
                 filter_complex = ";".join(filters)
 
                 xfade_cmd = [
-                    "ffmpeg", "-y",
+                    self.ffmpeg_bin, "-y",
                     *inputs,
                     "-filter_complex", filter_complex,
                     "-map", f"[{current_input}]",
@@ -920,10 +1440,10 @@ class VideoRenderer:
                 subprocess.run(xfade_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 print("    ✓ Scene transitions rendered with frame-accurate timing")
             except Exception as e:
-                print(f"    [!] xfade failed ({e}). Falling back to clean direct cuts.")
-                self._fallback_concat(scene_video_clips, raw_video_path)
+                print(f"    [!] xfade failed ({e}). Falling back to exact-duration direct cuts.")
+                self._fallback_concat(scene_video_clips, raw_video_path, scene_durations=exact_scene_durs)
         else:
-            self._fallback_concat(scene_video_clips, raw_video_path)
+            self._fallback_concat(scene_video_clips, raw_video_path, scene_durations=exact_scene_durs)
 
         # Hollywood & Open-Source VFX Compositing Pass (Natron, Effekseer, OpenVDB, SVG.js, OpenToonz)
         if self.vfx_modes and "none" not in self.vfx_modes:

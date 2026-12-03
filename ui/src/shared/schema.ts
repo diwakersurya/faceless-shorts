@@ -69,6 +69,7 @@ export const reviseScriptSchema = z.object({
   scriptModel: z.string().trim().max(120).default(""),
   stickman: z.boolean().default(false),
   dialogue: z.boolean().default(false),
+  featuring: z.array(modelId).max(10).default([]),
 });
 export type ReviseScriptRequest = z.infer<typeof reviseScriptSchema>;
 
@@ -83,6 +84,7 @@ export const scriptRequestSchema = z.object({
   tone: z.string().trim().max(200).default(""),
   stickman: z.boolean().default(false),
   dialogue: z.boolean().default(false),
+  featuring: z.array(modelId).max(10).default([]),
 });
 export type ScriptRequest = z.infer<typeof scriptRequestSchema>;
 
@@ -95,6 +97,13 @@ export const createStoryboardSchema = z.object({
   language: key.optional(),
   scriptEngine: key.optional(),
   scriptModel: z.string().trim().max(120).optional(),
+  carryForward: z
+    .object({
+      visuals: z.boolean().default(true),
+      audio: z.boolean().default(true),
+      subtitles: z.boolean().default(true),
+    })
+    .optional(),
   script: draftScriptSchema,
 });
 export type CreateStoryboardPayload = z.infer<typeof createStoryboardSchema>;
@@ -113,6 +122,12 @@ export type UpdateStoryboardPayload = z.infer<typeof updateStoryboardSchema>;
 export const duplicateStoryboardSchema = z.object({
   variantLabel: z.string().trim().max(60).optional(),
 });
+
+export const watcherStartSchema = z.object({
+  storyboardId,
+  folder: z.string().trim().max(500).optional(),
+});
+export type WatcherStartPayload = z.infer<typeof watcherStartSchema>;
 
 /** One render, as the form sends it and the server checks it. */
 export const renderRequest = z
@@ -150,6 +165,8 @@ export const renderRequest = z
     stage: z.enum(["voice", "visuals", "all"]).optional(),
     reuseVoiceover: z.boolean().optional(),
     reuseVisuals: z.boolean().optional(),
+    forceReuseVisuals: z.boolean().optional(),
+    useVideoAudio: z.boolean().optional(),
     regenerateScenes: z.array(z.number().int().min(1).max(20)).max(20).optional(),
     scriptEngine: key,
     scriptModel: z.string().trim().max(120).optional(),
@@ -170,16 +187,24 @@ export type RenderRequest = z.infer<typeof renderRequest>;
 /** A finished video's file name. It comes from the address bar and from requests, so it is always checked. */
 export const videoName = z.string().regex(/^[\w-]{1,120}\.mp4$/);
 
-/** A model's name, kind and description. The limits come from the Python tool (options.myModels), which checks them again. */
-export const modelFields = (limits: { maxName: number; maxDescription: number }) =>
+/** A model's editable fields. The limits come from the Python tool (options.myModels), which checks them again. */
+export const modelFields = (limits: { maxName: number; maxDescription: number; maxStyle?: number; maxPersonality?: number }) =>
   z.object({
     name: z.string().trim().min(1, "Give the model a name").max(limits.maxName, `At most ${limits.maxName} characters`),
     kind: key,
     description: z.string().trim().max(limits.maxDescription, `At most ${limits.maxDescription} characters`),
+    style: z.string().trim().max(limits.maxStyle ?? 80, `At most ${limits.maxStyle ?? 80} characters`).default(""),
+    personality: z.string().trim().max(limits.maxPersonality ?? 300, `At most ${limits.maxPersonality ?? 300} characters`).default(""),
+    defaultVoice: z.string().trim().max(60).default(""),
   });
 export type ModelFields = z.infer<ReturnType<typeof modelFields>>;
 /** What the server accepts before the Python tool applies the exact limits. */
-export const anyModelFields = modelFields({ maxName: 100, maxDescription: 1000 });
+export const anyModelFields = modelFields({ maxName: 100, maxDescription: 1000, maxStyle: 120, maxPersonality: 600 });
+export const editModelSchema = anyModelFields.extend({
+  regenerate: z.boolean().optional(),
+  editPrompt: z.string().trim().max(500).optional(),
+});
+export type EditModelPayload = z.infer<typeof editModelSchema>;
 
 export const settings = z.object({
   /** Left out: the saved key stays as it is. Empty: the saved key is forgotten. */
@@ -190,6 +215,12 @@ export const settings = z.object({
     // Google checks the key when it is saved (config --gemini-key); here only spaces inside it are refused.
     // Keys are not always letters, digits, - and _: newer ones look like "AQ.Ab8…".
     .regex(/^\S*$/, "A Gemini API key has no spaces in it")
+    .optional(),
+  heygenKey: z
+    .string()
+    .trim()
+    .max(300)
+    .regex(/^\S*$/, "A HeyGen API key has no spaces in it")
     .optional(),
 });
 export type Settings = z.infer<typeof settings>;

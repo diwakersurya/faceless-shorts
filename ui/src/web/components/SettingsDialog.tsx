@@ -10,56 +10,115 @@ import { settings } from "../../shared/schema";
 import type { Options } from "../api";
 import { useSaveSettings } from "../queries";
 
-/** Settings for this computer: the Gemini API key for Google's online models. */
+/** Settings for this computer: API keys for Google Gemini and HeyGen. */
 export function SettingsDialog({ options, onClose }: { options: Options; onClose: () => void }) {
   const save = useSaveSettings();
-  const [key, setKey] = useState(""); // a saved key is never sent to the page, so the field starts empty
-  const [keyShown, setKeyShown] = useState(false);
-  const parsed = settings.safeParse(key.trim() ? { geminiKey: key } : {});
+  const [geminiKey, setGeminiKey] = useState(""); // saved keys are never sent back to the page
+  const [geminiShown, setGeminiShown] = useState(false);
+  const [heygenKey, setHeygenKey] = useState("");
+  const [heygenShown, setHeygenShown] = useState(false);
+
+  const payload: { geminiKey?: string; heygenKey?: string } = {};
+  if (geminiKey.trim()) payload.geminiKey = geminiKey;
+  if (heygenKey.trim()) payload.heygenKey = heygenKey;
+
+  const parsed = settings.safeParse(payload);
   const problem = (field: string) => (parsed.success ? undefined : parsed.error.issues.find((i) => i.path[0] === field)?.message);
-  const ready = parsed.success && key.trim() !== "" && !save.isPending;
-  const { configured, source, ending } = options.gemini;
-  const keyStatus = problem("geminiKey")
+  const hasChanges = Boolean(geminiKey.trim() || heygenKey.trim());
+  const ready = parsed.success && hasChanges && !save.isPending;
+
+  const { configured: gConf, source: gSrc, ending: gEnd } = options.gemini;
+  const gStatus = problem("geminiKey")
     ? ({ type: "error", message: problem("geminiKey") } as const)
-    : key.trim() || !configured
-      ? undefined // a new key is checked with Google when it is saved
-      : ({ type: "success", message: source === "settings" ? `A key ending in ${ending} is saved.` : `Using the key ending in ${ending} from ${source}, set where this app was started.` } as const);
+    : geminiKey.trim() || !gConf
+      ? undefined
+      : ({
+          type: "success",
+          message: gSrc === "settings" ? `A key ending in ${gEnd} is saved.` : `Using the key ending in ${gEnd} from ${gSrc}, set where this app was started.`,
+        } as const);
+
+  const hg = options.heygen ?? { configured: false, source: null, ending: null };
+  const hgStatus = problem("heygenKey")
+    ? ({ type: "error", message: problem("heygenKey") } as const)
+    : heygenKey.trim() || !hg.configured
+      ? undefined
+      : ({
+          type: "success",
+          message:
+            hg.source === "settings"
+              ? `A key ending in ${hg.ending} is saved.`
+              : `Using the key ending in ${hg.ending} from ${hg.source}, set where this app was started.`,
+        } as const);
+
   const close = (open: boolean) => {
     if (!open) onClose();
   };
+
   return (
-    <Dialog isOpen onOpenChange={close} purpose="form" width={520}>
+    <Dialog isOpen onOpenChange={close} purpose="form" width={540}>
       <DialogHeader title="Settings" onOpenChange={close} />
       <form
         action={() => {
-          if (ready) save.mutate(parsed.data, { onSuccess: () => setKey("") });
+          if (ready) {
+            save.mutate(parsed.data, {
+              onSuccess: () => {
+                setGeminiKey("");
+                setHeygenKey("");
+              },
+            });
+          }
         }}
       >
         <VStack gap={4} paddingInline={4} paddingBlockEnd={4}>
           <InputGroup
             label="Gemini API key"
-            description="From aistudio.google.com/apikey. Gemini then writes scripts (free) and makes images and video (paid: the key needs billing set up). The key stays on the computer that runs this app."
-            status={keyStatus}
+            description="From aistudio.google.com/apikey. Scripts & voice-over work within Google's free limits; images & Veo video need billing. Kept locally on this computer."
+            status={gStatus}
           >
             <TextInput
-              label="Key"
+              label="Gemini key"
               isLabelHidden
               hasAutoFocus
-              type={keyShown ? "text" : "password"}
-              value={key}
-              onChange={setKey}
+              type={geminiShown ? "text" : "password"}
+              value={geminiKey}
+              onChange={setGeminiKey}
               autoComplete="off"
               hasSpellCheck={false}
-              placeholder={configured ? "Paste a new key to replace it" : "Paste the key"}
+              placeholder={gConf ? "Paste a new key to replace it" : "Paste your Gemini API key"}
               width="100%"
             />
-            <Button label={keyShown ? "Hide" : "Show"} icon={keyShown ? <EyeOff size={16} /> : <Eye size={16} />} variant="secondary" onClick={() => setKeyShown(!keyShown)} />
+            <Button label={geminiShown ? "Hide" : "Show"} icon={geminiShown ? <EyeOff size={16} /> : <Eye size={16} />} variant="secondary" onClick={() => setGeminiShown(!geminiShown)} />
           </InputGroup>
-          {source === "settings" && (
+          {gSrc === "settings" && (
             <HStack>
-              <Button label="Forget the saved key" variant="ghost" size="sm" isDisabled={save.isPending} onClick={() => save.mutate({ geminiKey: "" })} />
+              <Button label="Forget saved Gemini key" variant="ghost" size="sm" isDisabled={save.isPending} onClick={() => save.mutate({ geminiKey: "" })} />
             </HStack>
           )}
+
+          <InputGroup
+            label="HeyGen API key"
+            description="From app.heygen.com/settings (Subscriptions & API). Enables HeyGen AI Video (heygen-video-1, 5–30s vertical 9:16 clips). Kept locally on this computer."
+            status={hgStatus}
+          >
+            <TextInput
+              label="HeyGen key"
+              isLabelHidden
+              type={heygenShown ? "text" : "password"}
+              value={heygenKey}
+              onChange={setHeygenKey}
+              autoComplete="off"
+              hasSpellCheck={false}
+              placeholder={hg.configured ? "Paste a new key to replace it" : "Paste your HeyGen API key"}
+              width="100%"
+            />
+            <Button label={heygenShown ? "Hide" : "Show"} icon={heygenShown ? <EyeOff size={16} /> : <Eye size={16} />} variant="secondary" onClick={() => setHeygenShown(!heygenShown)} />
+          </InputGroup>
+          {hg.source === "settings" && (
+            <HStack>
+              <Button label="Forget saved HeyGen key" variant="ghost" size="sm" isDisabled={save.isPending} onClick={() => save.mutate({ heygenKey: "" })} />
+            </HStack>
+          )}
+
           <HStack justify="end" gap={2}>
             <Button label="Close" variant="secondary" onClick={onClose} />
             <Button label="Save" type="submit" variant="primary" isDisabled={!ready} isLoading={save.isPending} />

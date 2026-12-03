@@ -11,10 +11,11 @@ import { VStack } from "@astryxdesign/core/VStack";
 import * as stylex from "@stylexjs/stylex";
 import { Copy, Download, FileEdit, FileX, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { useNavigate } from "react-router";
 import { type SavedProject, type Video, api } from "../api";
 import { copyText } from "../clipboard";
 import { useDeleteVideo } from "../queries";
-import { go } from "../route";
+import { exportPath } from "../route";
 import { toast } from "../toast";
 import { megabytes } from "./Library";
 
@@ -32,12 +33,7 @@ const s = stylex.create({
   },
 });
 
-const close = () => go({ video: null });
-const onOpenChange = (open: boolean) => {
-  if (!open) close();
-};
-
-function Details({ video, onEditProject }: { video: Video; onEditProject?: (project: SavedProject) => void }) {
+function Details({ video, onClose, onEditProject }: { video: Video; onClose: () => void; onEditProject?: (project: SavedProject) => void }) {
   const remove = useDeleteVideo();
   const [confirming, setConfirming] = useState(false);
   const [loadingProject, setLoadingProject] = useState(false);
@@ -47,7 +43,7 @@ function Details({ video, onEditProject }: { video: Video; onEditProject?: (proj
     setLoadingProject(true);
     try {
       const project = await api.videoProject(video.name);
-      close();
+      onClose();
       onEditProject?.(project);
     } catch (e) {
       toast.bad(e instanceof Error ? e.message : "Could not load project.");
@@ -80,7 +76,56 @@ function Details({ video, onEditProject }: { video: Video; onEditProject?: (proj
           {video.title && <Button label="Copy title" size="sm" icon={<Copy size={14} />} onClick={() => copyText(video.title!, "Title copied")} />}
           {video.caption && <Button label="Copy caption" size="sm" icon={<Copy size={14} />} onClick={() => copyText(video.caption!, "Caption copied")} />}
           {hashtags && <Button label="Copy tags" size="sm" icon={<Copy size={14} />} onClick={() => copyText(hashtags, "Tags copied")} />}
+          {video.config && (
+            <Button
+              label="Copy config"
+              size="sm"
+              icon={<Copy size={14} />}
+              onClick={() => copyText(JSON.stringify(video.config, null, 2), "Render config copied")}
+            />
+          )}
         </HStack>
+        {video.config && (
+          <VStack gap={2}>
+            <Text type="label">Render configuration</Text>
+            <HStack gap={1} wrap="wrap">
+              {video.config.videoEngine && (
+                <Token
+                  label={`Video: ${video.config.videoEngine === "none" ? `still (${video.config.imageEngine ?? "image"})` : video.config.videoEngine}`}
+                  size="sm"
+                />
+              )}
+              {video.config.useVideoAudio ? (
+                <Token label="Audio: built-in video audio" size="sm" />
+              ) : (
+                video.config.ttsEngine && (
+                  <Token label={`Audio: ${video.config.ttsEngine}${video.config.voice ? ` (${video.config.voice})` : ""}`} size="sm" />
+                )
+              )}
+              {video.config.language && <Token label={`Lang: ${video.config.language}`} size="sm" />}
+              {video.config.speechMode && <Token label={`Mode: ${video.config.speechMode}`} size="sm" />}
+              {video.config.quality && <Token label={`Quality: ${video.config.quality}`} size="sm" />}
+              {video.config.artStyle && <Token label={`Style: ${video.config.artStyle}`} size="sm" />}
+              {video.config.transition && <Token label={`Transition: ${video.config.transition}`} size="sm" />}
+              {video.config.subtitlesEnabled !== undefined && (
+                <Token
+                  label={
+                    video.config.subtitlesEnabled
+                      ? `Subtitles: ${video.config.subtitleStyle ?? "on"}`
+                      : "Subtitles: off"
+                  }
+                  size="sm"
+                />
+              )}
+              {video.config.music && video.config.music !== "none" && <Token label={`Music: ${video.config.music}`} size="sm" />}
+              {video.config.effects && video.config.effects !== "none" && <Token label={`FX: ${video.config.effects}`} size="sm" />}
+              {video.config.featuring && video.config.featuring.length > 0 && (
+                <Token label={`Cast: ${video.config.featuring.join(", ")}`} size="sm" />
+              )}
+              {video.config.sceneCount && <Token label={`Scenes: ${video.config.sceneCount}`} size="sm" />}
+            </HStack>
+          </VStack>
+        )}
         <MetadataList>
           <MetadataListItem label="Made">
             <Timestamp value={video.createdAt} format="date_time" />
@@ -113,12 +158,17 @@ function Details({ video, onEditProject }: { video: Video; onEditProject?: (proj
 
 /** One short, opened from the list or from a link. `videos` undefined = the list is still loading. */
 export function VideoDialog({ name, videos, onEditProject }: { name: string; videos: Video[] | undefined; onEditProject?: (project: SavedProject) => void }) {
+  const navigate = useNavigate();
+  const close = () => navigate(exportPath());
+  const onOpenChange = (open: boolean) => {
+    if (!open) close();
+  };
   const video = videos?.find((v) => v.name === name);
   return (
     <Dialog isOpen onOpenChange={onOpenChange} purpose="info" width={820} maxHeight="90dvh">
       <DialogHeader title={video?.title ?? name} onOpenChange={onOpenChange} />
       {video ? (
-        <Details key={video.name} video={video} onEditProject={onEditProject} />
+        <Details key={video.name} video={video} onClose={close} onEditProject={onEditProject} />
       ) : videos ? (
         <EmptyState icon={<FileX size={32} />} title="This short is no longer there" description="It may have been deleted." actions={<Button label="Back to your shorts" onClick={close} />} />
       ) : null}

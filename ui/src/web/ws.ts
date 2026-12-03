@@ -1,6 +1,7 @@
 // Live WebSocket link to the server: pushes render progress, logs, queue, library, models, and settings updates.
-import type { Job, MyModels, QueuedJob } from "./api";
+import type { Job, MyModels, QueuedJob, WatcherStatus } from "./api";
 import { handleJobSnapshot, queryClient } from "./queries";
+import { toast } from "./toast";
 
 type ServerEvent =
   | { type: "job"; job: Job | null; queue: QueuedJob[] }
@@ -8,6 +9,7 @@ type ServerEvent =
   | { type: "models"; data: MyModels }
   | { type: "storyboards" }
   | { type: "project_assets"; projectName: string }
+  | { type: "watcher"; status: WatcherStatus }
   | { type: "options" };
 
 let socket: WebSocket | null = null;
@@ -46,6 +48,15 @@ export function connectSocket() {
       void queryClient.invalidateQueries({ queryKey: ["storyboards"] });
     } else if (msg.type === "project_assets") {
       void queryClient.invalidateQueries({ queryKey: ["project-assets", msg.projectName] });
+    } else if (msg.type === "watcher") {
+      const prev = queryClient.getQueryData<WatcherStatus>(["watcher"]);
+      queryClient.setQueryData(["watcher"], msg.status);
+      if (
+        msg.status.lastImported &&
+        msg.status.lastImported.importedAt !== prev?.lastImported?.importedAt
+      ) {
+        toast.ok(`Auto-attached ${msg.status.lastImported.fileName} → Scene ${msg.status.lastImported.sceneIndex}`);
+      }
     } else if (msg.type === "options") {
       void queryClient.invalidateQueries({ queryKey: ["options"] });
     }

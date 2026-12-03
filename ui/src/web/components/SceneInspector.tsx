@@ -3,6 +3,7 @@ import { Button } from "@astryxdesign/core/Button";
 import { FileInput } from "@astryxdesign/core/FileInput";
 import { Grid } from "@astryxdesign/core/Grid";
 import { HStack } from "@astryxdesign/core/HStack";
+import { MultiSelector } from "@astryxdesign/core/MultiSelector";
 import { Selector } from "@astryxdesign/core/Selector";
 import { Text } from "@astryxdesign/core/Text";
 import { TextArea } from "@astryxdesign/core/TextArea";
@@ -10,7 +11,7 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import { RefreshCw } from "lucide-react";
 import type { SceneDraft } from "../../shared/schema";
-import type { Options } from "../api";
+import type { MyModel, Options } from "../api";
 import { useUploadFile } from "../queries";
 import { toast } from "../toast";
 
@@ -22,6 +23,8 @@ type Props = {
   hasGeneratedVisual: boolean;
   busy: boolean;
   showVisualControls?: boolean;
+  knownModels?: MyModel[];
+  reelFeaturing?: string[];
   onChange: (patch: Partial<SceneDraft>) => void;
   onRegenerateNow: () => void;
 };
@@ -35,6 +38,8 @@ export function SceneInspector({
   hasGeneratedVisual,
   busy,
   showVisualControls = false,
+  knownModels = [],
+  reelFeaturing = [],
   onChange,
   onRegenerateNow,
 }: Props) {
@@ -83,6 +88,8 @@ export function SceneInspector({
           options={options.motions}
           value={scene.motion || "punch_zoom_in"}
           onChange={(motion) => motion && onChange({ motion })}
+          isDisabled={effectiveVe !== "none"}
+          description={effectiveVe !== "none" ? "Still-image Ken Burns only (video clips use their own motion)" : undefined}
         />
       </Grid>
 
@@ -101,6 +108,31 @@ export function SceneInspector({
         placeholder="Describe what happens on screen in this shot…"
         rows={2}
       />
+
+      {knownModels.length > 0 && (
+        <MultiSelector
+          label="Models in this scene (optional override)"
+          isOptional
+          options={knownModels.map((m) => ({
+            value: m.id,
+            label: m.name,
+            disabled:
+              (scene.featuring?.length ?? 0) >= options.myModels.maxFeatured &&
+              !(scene.featuring ?? []).includes(m.id),
+          }))}
+          value={scene.featuring ?? []}
+          onChange={(ids) => onChange({ featuring: ids.length > 0 ? ids : null })}
+          placeholder={
+            reelFeaturing.length > 0
+              ? `Inherits reel cast (${reelFeaturing
+                  .map((id) => knownModels.find((m) => m.id === id)?.name ?? id)
+                  .join(", ")})`
+              : "None"
+          }
+          triggerDisplay="badges"
+          hasClear
+        />
+      )}
 
       {isStickman && (
         <Grid columns={2} gap={3}>

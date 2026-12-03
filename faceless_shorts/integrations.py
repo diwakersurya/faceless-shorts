@@ -58,7 +58,7 @@ from faceless_shorts.config import (
     MFLUX_MODELS,
 )
 from urllib import error as urlerror
-from urllib.parse import urlencode
+from urllib.parse import quote as urlquote, urlencode
 from urllib import request as urlrequest
 
 __all__ = [
@@ -1664,3 +1664,276 @@ def doctor_report() -> str:
         except Exception:
             pass  # fall back to plain text
     return title + "\n" + _plain_table(headers, rows)
+
+
+# --------------------------------------------------------------------------- #
+# HeyGen Video API (v3 /models/videos — heygen-video-1)
+# --------------------------------------------------------------------------- #
+
+
+class HeyGenClient:
+    """Thin stdlib client for HeyGen's v3 generative video API (POST /v3/models/videos).
+
+    Key lookup order: HEYGEN_API_KEY env var -> user settings.json ("heygen_api_key").
+    Docs: https://developers.heygen.com/docs/quick-start
+    """
+
+    DEFAULT_MODEL = "heygen-video-1"
+
+    @classmethod
+    def base_url(cls) -> str:
+        return (_env("HEYGEN_BASE_URL") or "https://api.heygen.com").rstrip("/")
+
+    @classmethod
+    def key_source(cls) -> Optional[Tuple[str, str]]:
+        """Return (api_key, source) where source is 'HEYGEN_API_KEY' or 'settings', or None."""
+        env_key = _env("HEYGEN_API_KEY")
+        if env_key:
+            return env_key, "HEYGEN_API_KEY"
+        saved = str(load_user_settings().get("heygen_api_key") or "").strip()
+        if saved:
+            return saved, "settings"
+        return None
+
+    @classmethod
+    def api_key(cls) -> Optional[str]:
+        found = cls.key_source()
+        return found[0] if found else None
+
+    @classmethod
+    def available(cls) -> bool:
+        return cls.api_key() is not None
+
+    @classmethod
+    def problem(cls) -> Tuple[str, str]:
+        return (
+            "HeyGen API key not configured.",
+            "Add your HeyGen API key in Settings, or run: python -m faceless_shorts config --heygen-key -",
+        )
+
+    @classmethod
+    def seconds_for(cls, duration: float) -> int:
+        """Clamp target clip duration to HeyGen heygen-video-1 whole-second bounds (5..30s)."""
+        return max(5, min(30, int(round(float(duration)))))
+
+    @classmethod
+    def _request_json(
+        cls,
+        method: str,
+        path: str,
+        api_key: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: float = 30.0,
+    ) -> Tuple[int, Optional[Dict[str, Any]], str]:
+        url = f"{cls.base_url()}{path}"
+        headers = {
+            "x-api-key": api_key,
+            "Accept": "application/json",
+            "User-Agent": "faceless-shorts/1.0",
+        }
+        data = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(payload).encode("utf-8")
+        req = urlrequest.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urlrequest.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                try:
+                    return resp.status, json.loads(raw), raw
+                except ValueError:
+                    return resp.status, None, raw
+        except urlerror.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace") if e.fp else str(e)
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+            return e.code, parsed, raw
+        except (urlerror.URLError, TimeoutError, OSError) as e:
+            return 0, None, str(e)
+
+    @classmethod
+    def check_key(cls, key: str) -> Tuple[Optional[bool], str]:
+        """Validate a HeyGen API key against GET /v3/users/me."""
+        code, body, raw = cls._request_json("GET", "/v3/users/me", key, timeout=12.0)
+        if code == 200:
+            return True, "HeyGen accepted the key."
+        if code in (401, 403):
+            msg = ""
+            if isinstance(body, dict):
+                err = body.get("error")
+                if isinstance(err, dict):
+                    msg = str(err.get("message") or "")
+                elif isinstance(err, str):
+                    msg = err
+                else:
+                    msg = str(body.get("message") or "")
+            return False, f"HeyGen rejected the API key{f': {msg}' if msg else ''}."
+        if code == 0:
+            return None, f"Could not reach HeyGen ({raw[:120]})."
+        # Some key scopes may not allow /v3/users/me even when valid; treat 404/405 as inconclusive rather than hard reject.
+        if code in (404, 405):
+            return None, f"HeyGen key saved (endpoint returned HTTP {code})."
+        return False, f"HeyGen returned HTTP {code}: {raw[:160]}"
+
+    def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None):
+        self._key = api_key or self.api_key()
+        self.model = model or _env("HEYGEN_VIDEO_MODEL") or self.DEFAULT_MODEL
+
+    def upload_asset(self, file_path: str, cache_dir: Optional[str] = None) -> Optional[str]:
+        """Upload a local reference image via POST /v3/assets and return its asset_id (cached by SHA1)."""
+        if not self._key or not file_path or not os.path.exists(file_path):
+            return None
+        try:
+            with open(file_path, "rb") as fh:
+                raw_bytes = fh.read()
+        except OSError:
+            return None
+        if not raw_bytes:
+            return None
+
+        import hashlib
+        file_hash = hashlib.sha1(raw_bytes).hexdigest()
+        cache_path = os.path.join(cache_dir, "heygen_assets.json") if cache_dir else None
+        cache_map: Dict[str, str] = {}
+        if cache_path and os.path.exists(cache_path):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    cache_map = {str(k): str(v) for k, v in loaded.items() if v}
+            except (OSError, ValueError):
+                cache_map = {}
+        if file_hash in cache_map:
+            return cache_map[file_hash]
+
+        ext = os.path.splitext(file_path)[1].lower()
+        mime = {".png": "image/png", ".webp": "image/webp"}.get(ext, "image/jpeg")
+        filename = os.path.basename(file_path) or f"reference{ext or '.jpg'}"
+        boundary = f"----FacelessShorts{uuid.uuid4().hex}"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f"Content-Type: {mime}\r\n\r\n"
+        ).encode("utf-8") + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+        url = f"{self.base_url()}/v3/assets"
+        req = urlrequest.Request(
+            url,
+            data=body,
+            headers={
+                "x-api-key": self._key,
+                "Accept": "application/json",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": "faceless-shorts/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urlrequest.urlopen(req, timeout=60.0) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except (urlerror.HTTPError, urlerror.URLError, TimeoutError, OSError, ValueError) as e:
+            print(f"    [!] HeyGen asset upload failed ({filename}): {e}", flush=True)
+            return None
+
+        data = parsed.get("data") if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict) else parsed
+        asset_id = str((data or {}).get("asset_id") or (data or {}).get("id") or "").strip()
+        if not asset_id:
+            return None
+
+        if cache_path:
+            cache_map[file_hash] = asset_id
+            try:
+                os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                with open(cache_path, "w", encoding="utf-8") as fh:
+                    json.dump(cache_map, fh, indent=2)
+            except OSError:
+                pass
+        return asset_id
+
+    def generate_video(
+        self,
+        prompt: str,
+        output_path: str,
+        duration: float = 5.0,
+        aspect_ratio: str = "9:16",
+        resolution: str = "768p",
+        seed: Optional[int] = None,
+        reference_images: Optional[Sequence[Dict[str, str]]] = None,
+        timeout: float = 600.0,
+        poll_interval: float = 4.0,
+    ) -> Optional[str]:
+        """Generate a video clip via POST /v3/models/videos and poll GET /v3/models/videos/{video_id}."""
+        if not self._key:
+            print(f"    [!] {self.problem()[0]} {self.problem()[1]}", flush=True)
+            return None
+
+        sec = self.seconds_for(duration)
+        refs = list(reference_images or ())
+        mode = "reference_to_video" if refs else "text_to_video"
+        payload: Dict[str, Any] = {
+            "mode": mode,
+            "model": self.model,
+            "prompt": prompt.strip(),
+            "duration": sec,
+            "aspect_ratio": aspect_ratio,
+            "resolution": resolution,
+        }
+        if refs:
+            payload["reference_images"] = refs
+        if seed is not None:
+            payload["seed"] = int(seed)
+
+        code, body, raw = self._request_json("POST", "/v3/models/videos", self._key, payload=payload, timeout=45.0)
+        if code not in (200, 201, 202) or not isinstance(body, dict):
+            err_msg = ""
+            if isinstance(body, dict):
+                err = body.get("error")
+                err_msg = err.get("message", "") if isinstance(err, dict) else str(err or body.get("message") or "")
+            print(f"    [!] HeyGen video request failed (HTTP {code}): {err_msg or raw[:200]}", flush=True)
+            return None
+
+        data = body.get("data") if isinstance(body.get("data"), dict) else body
+        video_id = str(data.get("video_id") or data.get("id") or "").strip()
+        if not video_id:
+            print(f"    [!] HeyGen did not return a video_id: {raw[:200]}", flush=True)
+            return None
+
+        print(f"    → HeyGen ({self.model}, {sec}s, {aspect_ratio}): queued video {video_id}...", flush=True)
+        deadline = time.monotonic() + float(timeout)
+        video_url = ""
+        while time.monotonic() < deadline:
+            p_code, p_body, p_raw = self._request_json(
+                "GET", f"/v3/models/videos/{urlquote(video_id, safe='')}", self._key, timeout=25.0
+            )
+            if p_code == 200 and isinstance(p_body, dict):
+                p_data = p_body.get("data") if isinstance(p_body.get("data"), dict) else p_body
+                status = str(p_data.get("status") or "").lower()
+                if status == "completed":
+                    video_url = str(p_data.get("video_url") or p_data.get("url") or "").strip()
+                    break
+                if status in ("failed", "cancelled", "error"):
+                    fail_msg = str(p_data.get("failure_message") or p_data.get("error") or status)
+                    print(f"    [!] HeyGen video {video_id} {status}: {fail_msg}", flush=True)
+                    return None
+            elif p_code in (401, 403, 404):
+                print(f"    [!] HeyGen status poll failed (HTTP {p_code}): {p_raw[:160]}", flush=True)
+                return None
+            time.sleep(poll_interval)
+
+        if not video_url:
+            print(f"    [!] HeyGen video {video_id} timed out before completing.", flush=True)
+            return None
+
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        dl_req = urlrequest.Request(video_url, headers={"User-Agent": "faceless-shorts/1.0"})
+        try:
+            with urlrequest.urlopen(dl_req, timeout=120.0) as resp, open(output_path, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+                return output_path
+        except (urlerror.URLError, TimeoutError, OSError) as e:
+            print(f"    [!] Failed downloading HeyGen video {video_id}: {e}", flush=True)
+        return None
+

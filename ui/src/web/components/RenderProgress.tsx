@@ -13,7 +13,8 @@ import { Copy, Play, Square, Terminal, X } from "lucide-react";
 import { useState } from "react";
 import type { Job, QueuedJob } from "../api";
 import { useCancelRender, useRemoveQueued } from "../queries";
-import { go } from "../route";
+import { useNavigate } from "react-router";
+import { exportPath } from "../route";
 import { toast } from "../toast";
 
 const s = stylex.create({
@@ -35,20 +36,22 @@ const s = stylex.create({
   },
   track: {
     width: "100%",
-    height: 3,
+    height: 4,
     backgroundColor: "var(--color-background-muted, #e5e7eb)",
     overflow: "hidden",
   },
   fill: {
     height: "100%",
-    backgroundColor: "var(--color-accent, #2563eb)",
+    backgroundImage: "var(--studio-progress-grad)",
     transition: "width 240ms ease-out",
   },
   fillDone: {
-    backgroundColor: "var(--color-border-success, #16a34a)",
+    backgroundImage: "none",
+    backgroundColor: "var(--studio-emerald, #10b981)",
   },
   fillFailed: {
-    backgroundColor: "var(--color-error, #dc2626)",
+    backgroundImage: "none",
+    backgroundColor: "var(--studio-crimson, #e11d48)",
   },
   queueRow: {
     paddingBlock: "var(--spacing-1)",
@@ -94,6 +97,7 @@ const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.fl
 
 /** Slim top progress bar with granular status and an on-demand modal for full logs. */
 export function RenderProgress({ job, queue = [] }: { job: Job; queue?: QueuedJob[] }) {
+  const navigate = useNavigate();
   const cancel = useCancelRender();
   const removeQueued = useRemoveQueued();
   const [confirming, setConfirming] = useState(false);
@@ -142,7 +146,7 @@ export function RenderProgress({ job, queue = [] }: { job: Job; queue?: QueuedJo
               {running ? `${pct}% · ` : ""}
               {clock(elapsed)}
             </Text>
-            {canWatch && <Button label="Watch" variant="primary" size="sm" icon={<Play size={13} />} onClick={() => go({ video: job.video })} />}
+            {canWatch && <Button label="Watch" variant="primary" size="sm" icon={<Play size={13} />} onClick={() => navigate(exportPath(job.video))} />}
             <Button label="Logs" variant="ghost" size="sm" icon={<Terminal size={13} />} onClick={() => setLogOpen(true)} />
             {running && <Button label="Stop" variant="secondary" size="sm" icon={<Square size={13} />} onClick={() => setConfirming(true)} />}
           </HStack>
