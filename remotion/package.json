@@ -1,0 +1,15 @@
+{
+  "name": "faceless-shorts-remotion",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Composable Remotion templates for Path 1 Faceless Reels (Narration + Images + Ken Burns + Karaoke Captions).",
+  "scripts": {
+    "studio": "remotion studio Root.tsx",
+    "render": "remotion render Root.tsx FacelessReel out/reel.mp4"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "remotion": "^4.0.0"
+  }
+}

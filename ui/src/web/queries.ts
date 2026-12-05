@@ -16,6 +16,20 @@ const TICK = 1500;
 
 export const useOptions = () => useQuery({ queryKey: ["options"], queryFn: api.options, staleTime: 30_000 });
 export const useVideos = () => useQuery({ queryKey: ["videos"], queryFn: api.videos });
+export const useModelTask = () =>
+  useQuery({
+    queryKey: ["model-task"],
+    queryFn: async () => (await api.modelTask()).task,
+  });
+
+export const useClearModelTask = () =>
+  useMutation({
+    mutationFn: api.clearModelTask,
+    onSuccess: (res) => {
+      queryClient.setQueryData(["model-task"], res.task);
+    },
+  });
+
 export const useMyModels = () => useQuery({ queryKey: ["models"], queryFn: api.myModels });
 export const useStoryboards = () => useQuery({ queryKey: ["storyboards"], queryFn: api.storyboards });
 export const useProjectAssets = (projectName: string | null | undefined) =>
@@ -108,7 +122,7 @@ export const useDeleteStoryboard = () =>
     mutationFn: (id: string) => api.deleteStoryboard(id),
     onSuccess: (res) => {
       keepStoryboards(res.storyboards);
-      toast.ok("Storyboard deleted");
+      toast.ok("Project deleted");
     },
   });
 

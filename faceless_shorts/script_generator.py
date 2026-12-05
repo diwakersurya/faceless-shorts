@@ -19,6 +19,10 @@ class Scene:
     duration_estimate: float = 5.0
     # What --video-engine stickman draws for this scene (see stickman.py); None picks it from the text.
     stick: Optional[Dict] = None
+    # Pro Stickman Explainer block for Remotion + RoughJS (template, theme, hostPose, icon, stat/chart/comparison/flow/checklist).
+    explainer: Optional[Dict] = None
+    # What --video-engine blender renders for this scene (action, camera, mood, set_name).
+    blender: Optional[Dict] = None
     # Your models in this scene, by id or name (my_models.py). None: the ones the short features; []: none.
     featuring: Optional[List[str]] = None
     # Optional per-scene overrides for exact director control.
@@ -810,51 +814,100 @@ def _direction_instructions(
         notes.append(f"Tone and creative direction: {tone.strip()}.")
     if models:
         from faceless_shorts import my_models
-        brief = my_models.script_brief(models)
+        brief = my_models.script_brief(models, for_stickman=for_stickman)
         notes.append(
             "RECURRING CHARACTER / OBJECT MODELS (keep them 100% consistent across every scene and multipart episodes):\n"
             f"{brief}\n"
-            "  Use their exact names in 'cast', 'speaker' (when speaking), 'visual_style', and every scene's 'visual_prompt' where they appear. "
+            "  Use their exact names in 'cast', 'speaker' (when speaking), and every scene where they appear. "
             "Optionally set each scene's 'featuring' array to the model id(s) visible in that specific shot (or omit to feature all of them)."
         )
     if dialogue_mode:
         notes.append(
-            "DIALOGUE MODE (Characters speak, NO narrator): Every scene's 'text' MUST be direct spoken dialogue "
-            "said aloud by an on-screen character (never third-person narration). Set 'speaker' to the speaking "
-            "character's name (e.g. 'Kid', 'Mom') and list every speaking character in 'cast'. Frame each scene's "
-            "'visual_prompt' so the speaking character is clearly visible on screen speaking with matching emotion and lip movement."
+            "CHARACTER DIALOGUE MODE (Characters speak directly; Narrator is OPTIONAL): Write engaging spoken dialogue "
+            "said aloud by on-screen characters (set 'speaker' to the character's name like 'Kabir', 'Chacha', 'Boss', 'Mom'). "
+            "You MAY optionally include 'Narrator' for a brief 1-line setup, time-skip, or closing punchline if it helps the story, "
+            "or omit 'Narrator' completely for pure character dialogue. List every speaking role in 'cast'."
         )
     else:
         notes.append(
             "NARRATOR MODE: Write the spoken lines as a cohesive narrator telling the story (set 'speaker' to 'Narrator')."
         )
     if for_stickman:
-        from faceless_shorts import stickman
+        from faceless_shorts import my_models, sketch_assets, stickman
         actions = ", ".join(stickman.ACTIONS.keys())
-        chars = ", ".join(stickman.CHARACTERS.keys())
+        custom_chars = [c["id"] for c in sketch_assets.list_custom_characters()]
+        chars = ", ".join(list(stickman.CHARACTERS.keys()) + custom_chars)
+        custom_bgs = [b["id"] for b in sketch_assets.list_custom_backgrounds()]
+        bgs = ", ".join(list(stickman.BACKGROUNDS.keys()) + custom_bgs)
+        accessories = ", ".join(sorted(sketch_assets.ACCESSORY_SLOTS.keys()))
+        builtin_props = ", ".join(sorted(k for k in sketch_assets.BUILTIN_SVGS.keys() if k not in sketch_assets.ACCESSORY_SLOTS))
+        unified_models = my_models.all_models()
+        model_note = ""
+        if unified_models:
+            lines = []
+            for m in unified_models[:16]:
+                m_char = (m.stick or {}).get("character") or ""
+                is_actor = m.is_person or (m_char in stickman.CHARACTERS) or (sketch_assets.get_custom_character(m_char or m.id) is not None)
+                if is_actor:
+                    accs = list((m.stick or {}).get("accessories") or [])
+                    lines.append(
+                        f"  - {m.name} (id={m.id}, character={m_char or 'default'}, "
+                        f"accessories={accs}, personality={m.personality or 'general'})"
+                    )
+                else:
+                    lines.append(
+                        f"  - {m.name} (object, svg_prop={(m.stick or {}).get('svg_prop') or m.id})"
+                    )
+            model_note = (
+                "\n  UNIFIED MODELS & OBJECTS LIBRARY (reuse by exact name/id when they fit; their saved stickman look & accessories are applied automatically):\n"
+                + "\n".join(lines)
+            )
         notes.append(
-            "For EVERY scene include a 'stick' object with keys: "
-            f"'action' (one of: {actions}), optional 'other' (second figure action from the same list), "
-            f"optional 'character' and 'other_character' (one of: {chars}), "
-            "optional short 'bubble' (1-4 chars like '?' or 'NO'), optional 'other_bubble', "
-            "and 'headline' (short 2-5 word punchy title for the top of the frame)."
+            "STICKMAN EXPLAINER MODE (monetizable YouTube Shorts / Reels whiteboard explainer — like Casually Explained / CGP Grey / whiteboard finance):\n"
+            "  1. SHORT PUNCHY BEATS: Write 6–8 crisp explainer scenes (8–15 spoken words each, ~3.5–5s per scene). ONE clear concept per scene.\n"
+            "  2. MONETIZABLE EXPLAINER VISUALS: For EVERY scene include an 'explainer' object with:\n"
+            "     - 'template': rotate cleanly across: 'stat', 'comparison', 'chart', 'flow', 'checklist', 'callout'\n"
+            "     - 'theme': 'paper' (warm whiteboard), 'slate' (modern dark), or 'chalkboard' (pick ONE consistent theme across the whole video)\n"
+            "     - 'hostPose': one of 'explain', 'point', 'think', 'shock', 'celebrate', 'shrug'\n"
+            "     - 'icon': one Lucide icon slug from: brain, trending-up, wallet, clock, flame, target, shield, zap, lightbulb, rocket, alert-triangle, check-circle, dollar-sign, heart, users, trophy, lock, book-open, bar-chart\n"
+            "     - 'headline': punchy 2–4 word top title\n"
+            "     - 'triggerWord': exact word from 'text' where the main diagram/stat punches in\n"
+            "     - Template payload (include the matching key for 'template'):\n"
+            "       * stat: 'stat': {'value': '93%', 'label': 'short 3-5 word caption'}\n"
+            "       * comparison: 'comparison': {'leftTitle': '99%', 'leftPoints': ['A', 'B'], 'rightTitle': '1%', 'rightPoints': ['C', 'D']}\n"
+            "       * chart: 'chart': {'kind': 'bar' or 'line', 'label': 'Chart Title', 'points': [{'label': 'Y1', 'value': 15}, {'label': 'Y3', 'value': 42}, {'label': 'Y5', 'value': 95}]}\n"
+            "       * flow: 'flow': {'items': ['Step 1', 'Step 2', 'Step 3']}\n"
+            "       * checklist: 'checklist': {'items': ['Point 1', 'Point 2', 'Point 3']}\n"
+            "       * callout: 'callout': {'keyword': 'COMPOUNDING', 'subtext': 'Small daily wins multiply'}\n"
+            "  3. Also include a concise 'stick' fallback object ('background', 'actors', 'headline') for compatibility."
+            f"{model_note}"
         )
     return ("\n\nAdditional direction:\n- " + "\n- ".join(notes)) if notes else ""
 
 
-def _script_from_data(data: Optional[Dict], topic: str) -> Optional[VideoScript]:
+def _script_from_data(data: Optional[Dict], topic: str, for_stickman: bool = False) -> Optional[VideoScript]:
     """Turn the JSON a language model wrote (the shape LLM_SYSTEM_PROMPT asks for) into a script.
     None when it is not usable: no scenes, or fewer than two with spoken text."""
     try:
         if not data or not data.get("scenes"):
             return None
+        enriched_sticks = None
+        if for_stickman:
+            from faceless_shorts import sketch_assets
+            enriched_sticks = sketch_assets.enrich_script_stick_scenes(data)
         scenes = [
             Scene(
                 index=s.get("index", i + 1),
                 text=s.get("text", ""),
                 visual_prompt=s.get("visual_prompt", ""),
                 motion=s.get("motion", "punch_zoom_in"),
-                stick=s.get("stick") if isinstance(s.get("stick"), dict) else None,
+                stick=(
+                    enriched_sticks[i]
+                    if enriched_sticks is not None and i < len(enriched_sticks)
+                    else (s.get("stick") if isinstance(s.get("stick"), dict) else None)
+                ),
+                explainer=s.get("explainer") if isinstance(s.get("explainer"), dict) else None,
+                blender=s.get("blender") if isinstance(s.get("blender"), dict) else None,
                 featuring=list(s["featuring"]) if isinstance(s.get("featuring"), list) else None,
                 headline=s.get("headline") or None,
                 speaker=str(s.get("speaker")).strip() if s.get("speaker") else None,
@@ -884,6 +937,75 @@ def _script_from_data(data: Optional[Dict], topic: str) -> Optional[VideoScript]
     except Exception:
         return None
 
+def _build_storyboard_prompt(
+    topic: str,
+    language: str,
+    scene_count: Optional[int] = None,
+    tone: str = "",
+    for_stickman: bool = False,
+    dialogue_mode: bool = False,
+    models: Sequence = (),
+) -> str:
+    """Build a rich storyboard-generation prompt that turns even a short 1-line idea into a complete vertical short."""
+    from faceless_shorts.config import LANGUAGES, SCENE_MOTIONS
+
+    spoken = LANGUAGES.get(language, {}).get("name", language)
+    if for_stickman:
+        visual_rules = (
+            "- Stick-figure comic mode: DO NOT write hyper-realistic, photorealistic, lighting, or camera-movement descriptions. "
+            "Keep 'visual_style' brief (e.g. 'Clean hand-drawn stickman comic') and each scene's 'visual_prompt' to a plain 1-line staging summary.\n"
+        )
+    else:
+        visual_rules = (
+            "- Include a top-level 'visual_style' describing the shared setting, lighting, color palette, and recurring character appearance so every scene feels like ONE cohesive film.\n"
+            "- Write vivid, specific, self-contained 'visual_prompt' descriptions for every scene (framing, lighting, camera move, exact character appearance & clothing).\n"
+            f"- Give each scene a varied 'motion' from: {', '.join(SCENE_MOTIONS)}.\n"
+        )
+    return (
+        f"You are an expert vertical short-form video director & storyteller (YouTube Shorts / Reels / TikTok).\n"
+        f"Turn the following idea (even if it is just a brief one-liner!) into a complete, engaging, original scene-by-scene storyboard:\n"
+        f"IDEA: {topic}\n\n"
+        f"STORYTELLING RULES:\n"
+        f"- Even if the user gave only a 1-line premise, expand it into a vivid, memorable mini-story with a real 3-second hook, clear progression, emotional/curious middle, and satisfying payoff or punchline.\n"
+        f"- NEVER use generic clickbait filler like 'Nobody tells you the brutal truth', '99% of people don't know', or vague motivational fluff.\n"
+        f"- Keep each scene's spoken 'text' crisp, natural, and easy to say aloud (1–2 punchy sentences, ~10–20 words per scene).\n"
+        f"- Write the title, hook, every scene's text, and cta in {spoken}. Write visual_prompt and visual_style in English.\n"
+        f"{visual_rules}"
+        f"- Include a top-level 'cast' object mapping each speaking role (e.g. 'Narrator' or character names like 'Ela', 'Kid', 'Mom') to a concise description stating gender, age group (child/young/adult/older), and tone, and set 'speaker' on every scene."
+        f"{_direction_instructions(scene_count, tone, for_stickman, dialogue_mode=dialogue_mode, models=models)}"
+    )
+
+
+def _agy_lookup(
+    topic: str,
+    language: str,
+    scene_count: Optional[int] = None,
+    tone: str = "",
+    for_stickman: bool = False,
+    dialogue_mode: bool = False,
+    models: Sequence = (),
+) -> Optional[VideoScript]:
+    """Ask local `agy` CLI to expand even a 1-line idea into a rich multi-scene storyboard JSON."""
+    from faceless_shorts import agy_cli
+
+    if not agy_cli.available():
+        return None
+    prompt = _build_storyboard_prompt(
+        topic=topic,
+        language=language,
+        scene_count=scene_count,
+        tone=tone,
+        for_stickman=for_stickman,
+        dialogue_mode=dialogue_mode,
+        models=models,
+    )
+    try:
+        data = agy_cli.write_json(prompt, system=LLM_SYSTEM_PROMPT)
+    except Exception:
+        return None
+    return _script_from_data(data, topic, for_stickman=for_stickman)
+
+
 def _gemini_lookup(
     topic: str,
     language: str,
@@ -895,18 +1017,16 @@ def _gemini_lookup(
     models: Sequence = (),
 ) -> Optional[VideoScript]:
     """Ask Gemini (online) for a fresh script. None when there is no key or no usable script comes back."""
-    from faceless_shorts.config import LANGUAGES, SCENE_MOTIONS
     from faceless_shorts.integrations import GeminiClient
 
-    spoken = LANGUAGES.get(language, {}).get("name", language)
-    prompt = (
-        f"Turn the following story / idea into a complete scene-by-scene short vertical video script:\n{topic}\n\n"
-        f"Write the title, the hook, every scene's text and the cta in {spoken}. Write every visual_prompt and visual_style in English.\n"
-        f"Stay faithful to the user's story — NEVER use generic clickbait openers like 'Nobody tells you the brutal truth' or '99% of people'.\n"
-        f"IMPORTANT for visual continuity: include a top-level 'visual_style' string describing the shared setting, lighting, color palette, and recurring character appearances so every scene connects into ONE cohesive reel, and make each scene's visual_prompt flow seamlessly from the previous scene.\n"
-        f"IMPORTANT for voices: include a top-level 'cast' object mapping each speaking role (e.g. 'Narrator' or character names like 'Kid', 'Mom', 'Grandpa') to a concise description that ALWAYS states their gender, age group (child/young/adult/older), and role/tone (e.g. 'warm adult female, caring mother' or 'curious child boy, energetic kid'), and set 'speaker' on every scene to the role speaking that line.\n"
-        f"Give each scene a different motion from this list: {', '.join(SCENE_MOTIONS)}."
-        f"{_direction_instructions(scene_count, tone, for_stickman, dialogue_mode=dialogue_mode, models=models)}"
+    prompt = _build_storyboard_prompt(
+        topic=topic,
+        language=language,
+        scene_count=scene_count,
+        tone=tone,
+        for_stickman=for_stickman,
+        dialogue_mode=dialogue_mode,
+        models=models,
     )
     return _script_from_data(GeminiClient().write_json(prompt, system=LLM_SYSTEM_PROMPT, model=model), topic)
 
@@ -915,15 +1035,18 @@ def revise_script(
     script: VideoScript,
     feedback: str,
     language: str = "en",
-    script_engine: str = "auto",
+    script_engine: str = "agy",
     script_model: Optional[str] = None,
     for_stickman: bool = False,
     dialogue_mode: bool = False,
     models: Sequence = (),
 ) -> Optional[VideoScript]:
-    """Revise an existing storyboard JSON using user feedback while preserving visual continuity and cast."""
+    """Revise an existing storyboard JSON using user feedback exclusively via local `agy` CLI."""
+    from faceless_shorts import agy_cli
     from faceless_shorts.config import LANGUAGES, SCENE_MOTIONS
-    from faceless_shorts.integrations import GeminiClient
+
+    if not agy_cli.available():
+        raise ValueError("Local `agy` CLI was not found. Install `agy` to revise storyboards.")
 
     spoken = LANGUAGES.get(language, {}).get("name", language)
     prompt = (
@@ -932,18 +1055,19 @@ def revise_script(
         f"User feedback to apply:\n{feedback.strip()}\n\n"
         f"Return the updated complete storyboard JSON in the exact same structure (title, niche, target_duration, hook, visual_style, cast, scenes, cta, tags). "
         f"Keep spoken text in {spoken} and visual_prompt/visual_style in English. "
-        f"Preserve visual continuity across all scenes and keep 'speaker' on every scene. "
+        f"Preserve visual continuity across all scenes, keep 'speaker' and 'blender' (action, camera, mood) on every scene. "
         f"Motions must come from: {', '.join(SCENE_MOTIONS)}."
         f"{_direction_instructions(None, '', for_stickman, dialogue_mode=dialogue_mode, models=models)}"
     )
-    data = GeminiClient().write_json(prompt, system=LLM_SYSTEM_PROMPT, model=script_model)
+    data = agy_cli.write_json(prompt, system=LLM_SYSTEM_PROMPT)
     return _script_from_data(data, script.title or script.niche)
+
 
 def create_or_get_script(
     niche_or_topic: str,
     language: str = "en",
     use_llm: bool = True,
-    script_engine: str = "auto",
+    script_engine: str = "agy",
     scene_count: Optional[int] = None,
     tone: str = "",
     for_stickman: bool = False,
@@ -952,66 +1076,43 @@ def create_or_get_script(
     models: Sequence = (),
 ) -> VideoScript:
     """
-    Unified resolver:
-      0. Gemini (online), only when script_engine="gemini" asks for it by name
-      1. Pre-built template / language-suffixed preset (presets/<niche>_<lang>.json)
-      2. Curated topic knowledge pack (factual scene scripts for popular topics)
-      3. Free local LLM (Ollama / OpenAI-compatible) when reachable
-      4. Dynamic viral script builder for any topic (all 11 languages)
+    Unified script resolver:
+      1. Explicit pre-built preset (when `niche_or_topic` matches a preset file)
+      2. Local `agy` CLI (sole script writer for all custom ideas — turns even a 1-liner into a complete script & storyboard)
+      3. Offline fallback (`use_llm=False` only, used by offline tests)
     """
     key = niche_or_topic.lower().replace(" ", "_")
     lang = (language or "en").lower()
 
-    # 0. Asked for by name, so it goes first; the steps below still give a script when Gemini does not.
-    if script_engine == "gemini":
-        gemini_script = _gemini_lookup(
+    # 1. Explicit pre-built preset (language aware)
+    template = get_template(key, language=lang)
+    if template:
+        return template
+
+    # 2. Local `agy` CLI is the sole script writer for custom ideas
+    if use_llm:
+        from faceless_shorts import agy_cli
+
+        if not agy_cli.available():
+            raise ValueError("Local `agy` CLI was not found. Install `agy` to generate scripts from ideas.")
+        agy_script = _agy_lookup(
             niche_or_topic,
             lang,
             scene_count=scene_count,
             tone=tone,
             for_stickman=for_stickman,
-            model=script_model,
             dialogue_mode=dialogue_mode,
             models=models,
         )
-        if gemini_script:
-            return gemini_script
-        print("    [!] Gemini did not write the script; the built-in script writer is used instead.")
+        if agy_script:
+            return agy_script
+        raise ValueError("agy CLI did not return a valid storyboard JSON. Check View agy Logs and try regenerating.")
 
-    # 1. Templates & presets (language aware)
-    template = get_template(key, language=lang)
-    if template:
-        return template
-
-    # 2. Curated knowledge packs (only for short topic queries, not multi-sentence story descriptions)
+    # 3. Offline fallback (only when use_llm=False)
     if len(niche_or_topic.split()) <= 6:
         knowledge = _knowledge_lookup(niche_or_topic)
         if knowledge:
             return knowledge
-
-    # 3. Optional LLM: use Gemini automatically if a key is saved (text is free within limits), else local LLM
-    if use_llm:
-        from faceless_shorts.integrations import GeminiClient
-        if script_engine != "gemini" and GeminiClient.key_source() is not None:
-            gemini_script = _gemini_lookup(
-                niche_or_topic,
-                lang,
-                scene_count=scene_count,
-                tone=tone,
-                for_stickman=for_stickman,
-                model=script_model,
-                dialogue_mode=dialogue_mode,
-                models=models,
-            )
-            if gemini_script:
-                return gemini_script
-        llm_script = _llm_lookup(
-            niche_or_topic, lang, scene_count=scene_count, tone=tone, for_stickman=for_stickman, model=script_model, models=models
-        )
-        if llm_script:
-            return llm_script
-
-    # 4. Dynamic viral script builder
     script = DynamicScriptBuilder.build(topic=niche_or_topic, niche=key, language=lang)
     if scene_count and 2 <= scene_count < len(script.scenes):
         script.scenes = script.scenes[:scene_count]

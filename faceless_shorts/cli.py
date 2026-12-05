@@ -571,7 +571,7 @@ def run_revise(args):
 
 def run_voice_preview(args):
     """Synthesize a short 2-second voice sample for previewing voices before rendering."""
-    from faceless_shorts.tts_engine import GeminiTTS, TTSEngine, resolve_gemini_voice
+    from faceless_shorts.tts_engine import GeminiTTS, MacOSTTS, TTSEngine, resolve_gemini_voice
 
     samples = {
         "en": "Here is how your voiceover will sound in the final short.",
@@ -595,12 +595,15 @@ def run_voice_preview(args):
         if res is None:
             print("Gemini could not synthesize the voice preview.", file=sys.stderr)
             sys.exit(1)
+    elif args.tts_engine == "macos":
+        MacOSTTS(args.voice).synthesize(text=text, output_path=out_path, voice=args.voice, rate=args.rate or "+0%")
     else:
         TTSEngine(default_voice=args.voice).synthesize(text=text, output_path=out_path, voice=args.voice, rate=args.rate or "+0%")
 
 
 def print_options():
     """Print every choice the generate command accepts as JSON (read by the web UI)."""
+    from faceless_shorts import agy_cli
     from faceless_shorts.config import GEMINI_VOICE_TRAITS
     from faceless_shorts.integrations import GeminiClient, HeyGenClient, StockBRoll
 
@@ -608,6 +611,7 @@ def print_options():
     heygen_key = HeyGenClient.key_source()
     # Short, for a list on a page; the command line gets the full steps from GeminiClient.problem().
     engine_fixes = {
+        "agy": None if agy_cli.available() else "Local `agy` CLI was not found on PATH.",
         "gemini": None if gemini_key else "Needs a Gemini API key. Add one in Settings, or with: config --gemini-key -",
     }
     video_fixes = {
@@ -679,7 +683,13 @@ def print_options():
         ],
         "motions": [{"value": m, "label": m.replace("_", " ").title()} for m in SCENE_MOTIONS],
         "stickActions": [{"value": a, "label": a.replace("_", " ").title()} for a in stickman.ACTIONS],
-        "stickCharacters": [{"value": k, "label": v} for k, v in stickman.CHARACTERS.items()],
+        "stickCharacters": [
+            {"value": k, "label": v} for k, v in stickman.CHARACTERS.items()
+        ] + [
+            {"value": c["id"], "label": f"{c.get('label', c['id'].title())} ({c.get('rig', 'biped')})"}
+            for c in __import__("faceless_shorts.sketch_assets", fromlist=["list_custom_characters"]).list_custom_characters()
+            if c["id"] not in stickman.CHARACTERS
+        ],
         "artStyles": [
             {"value": key, "label": s["name"], "description": s["description"], "category": s["category"]}
             for key, s in ART_STYLES.items()
@@ -722,7 +732,7 @@ def print_options():
             "maxStyle": my_models.MAX_STYLE,
             "maxPersonality": my_models.MAX_PERSONALITY,
             "describedByGemini": gemini_key is not None,
-            "canGenerateWithAi": gemini_key is not None,
+            "canGenerateWithAi": __import__("faceless_shorts.agy_cli", fromlist=["available"]).available(),
         },
         # The key itself never leaves this computer's settings: only whether there is one, where from, and its last 4 characters.
         "gemini": {
@@ -746,6 +756,29 @@ def print_options():
             "source": heygen_key[1] if heygen_key else None,
             "ending": heygen_key[0][-4:] if heygen_key else None,
         },
+        "agy": {
+            "available": __import__("faceless_shorts.agy_cli", fromlist=["available"]).available(),
+            "binary": __import__("faceless_shorts.agy_cli", fromlist=["find_agy"]).find_agy() or "",
+        },
+        "ffmpeg": {
+            "available": bool(__import__("shutil").which("ffmpeg")),
+        },
+        "macos": {
+            "available": bool(__import__("shutil").which("say")),
+            "voices": [
+                {
+                    "value": name,
+                    "label": f"{name} ({info.get('language', 'en').upper()})",
+                    "description": f"{info.get('gender', 'neutral')}, {info.get('age', 'adult')} — {info.get('vibe', '')}",
+                    "gender": info.get("gender", "neutral"),
+                    "age": info.get("age", "adult"),
+                    "language": info.get("language", "en"),
+                }
+                for name, info in __import__("faceless_shorts.config", fromlist=["MACOS_VOICES"]).MACOS_VOICES.items()
+            ],
+            "defaultVoice": __import__("faceless_shorts.config", fromlist=["DEFAULT_MACOS_VOICE"]).DEFAULT_MACOS_VOICE,
+        },
+        "downloadsFolder": (__import__("faceless_shorts.integrations", fromlist=["load_user_settings"]).load_user_settings().get("downloads_folder") or "~/Downloads"),
         "defaults": {
             "language": DEFAULT_LANGUAGE,
             "voice": LANGUAGES[DEFAULT_LANGUAGE]["default_voice"],
@@ -792,6 +825,8 @@ def run_config(args):
             if accepted is None:
                 print(f"{why} The key is saved without being checked.")
         changes["heygen_api_key"] = key
+    if getattr(args, "downloads_folder", None) is not None:
+        changes["downloads_folder"] = args.downloads_folder.strip() or "~/Downloads"
     if changes:
         save_user_settings(changes)
 
@@ -1007,7 +1042,7 @@ def main():
     gen_parser.add_argument("--script-engine", type=str, default=DEFAULT_SCRIPT_ENGINE, choices=list(SCRIPT_ENGINES.keys()), help="Who writes the script for a --topic: 'gemini' asks Google's Gemini (online, needs a key: see 'config --gemini-key'); 'auto' is the built-in writer")
     gen_parser.add_argument("--script-model", type=str, default="", help="Optional specific text model for script generation (e.g. 'gemini-3.5-pro' or an Ollama model name)")
     gen_parser.add_argument("--tts-engine", type=str, default=DEFAULT_TTS_ENGINE, choices=list(TTS_ENGINES.keys()), help="Who speaks the voice-over: 'edge' is Microsoft Edge-TTS (free, no key); 'gemini' is Google's speech model (online, needs a key). With gemini, --voice takes a Gemini voice such as Charon, Kore or Puck")
-    gen_parser.add_argument("--engine", type=str, default=DEFAULT_IMAGE_ENGINE, choices=list(IMAGE_ENGINES.keys()), help="Image generation engine: gemini (online, paid per image) or procedural")
+    gen_parser.add_argument("--engine", type=str, default=DEFAULT_IMAGE_ENGINE, choices=list(IMAGE_ENGINES.keys()), help="Image generation engine: agy (local CLI, default), gemini (online, paid per image), or procedural")
     gen_parser.add_argument("--video-engine", type=str, default=DEFAULT_VIDEO_ENGINE, choices=list(VIDEO_ENGINES.keys()), help="Scene video engine: a real-motion clip per scene instead of Ken Burns motion on a still image. 'stickman' draws animated stick figures by code (instant, free, offline); 'stock' fetches Pexels/Pixabay B-roll; 'gemini' is Google's online model (paid per second of video)")
     gen_parser.add_argument("--featuring", type=str, default="", help=f"Your models to put in every scene, by name or id, comma-separated (at most {my_models.MAX_FEATURED}; see 'models list'). Gemini and flux2-klein images use their photos, stickman draws their faces, other engines get their descriptions")
     gen_parser.add_argument("-o", "--output", type=str, help="Output MP4 file path")
@@ -1050,7 +1085,8 @@ def main():
     script_parser.add_argument("--script-model", type=str, default="", help="Optional specific text model (Gemini or local Ollama model name)")
     script_parser.add_argument("--scenes", type=int, default=None)
     script_parser.add_argument("--tone", type=str, default="")
-    script_parser.add_argument("--stickman", action="store_true", help="Ask the LLM to include stickman storyboard actions per scene")
+    script_parser.add_argument("--flow", type=str, default="", choices=["", "faceless", "ai_video", "stickman"], help="Target studio flow (faceless, ai_video, stickman)")
+    script_parser.add_argument("--stickman", action="store_true", help="Ask the LLM to include stickman explainer visual blocks per scene")
     script_parser.add_argument("--dialogue", action="store_true", help="Write direct character dialogue (characters speak, no narrator)")
     script_parser.add_argument("--featuring", type=str, default="", help="Comma-separated model ids or names to cast in this storyline")
     script_parser.add_argument("--json", action="store_true", help="Print compact JSON on stdout (used by the web UI)")
@@ -1062,6 +1098,7 @@ def main():
     rev_parser.add_argument("-l", "--language", type=str, default="en")
     rev_parser.add_argument("--script-engine", type=str, default=DEFAULT_SCRIPT_ENGINE, choices=list(SCRIPT_ENGINES.keys()))
     rev_parser.add_argument("--script-model", type=str, default="")
+    rev_parser.add_argument("--flow", type=str, default="", choices=["", "faceless", "ai_video", "stickman"])
     rev_parser.add_argument("--stickman", action="store_true")
     rev_parser.add_argument("--dialogue", action="store_true", help="Keep script as direct character dialogue (no narrator)")
     rev_parser.add_argument("--featuring", type=str, default="", help="Comma-separated model ids or names featured in this storyline")
@@ -1094,6 +1131,7 @@ def main():
     cfg_parser = subparsers.add_parser("config", help="Show or change the settings kept for this computer (Gemini & HeyGen API keys)")
     cfg_parser.add_argument("--gemini-key", type=str, default=None, help="Gemini API key from aistudio.google.com/apikey. Pass - to type or pipe it in instead of putting it on the command line; an empty string forgets it")
     cfg_parser.add_argument("--heygen-key", type=str, default=None, help="HeyGen API key from app.heygen.com/settings. Pass - to type or pipe it in instead of putting it on the command line; an empty string forgets it")
+    cfg_parser.add_argument("--downloads-folder", type=str, default=None, help="Folder watched for Mixamo .fbx and browser clip downloads (default: ~/Downloads)")
 
     # your models: a person or object from a photo or generated by AI, kept on this computer
     models_parser = subparsers.add_parser("models", help="Your models: reusable AI-generated or photo characters/objects for reels (list, add, generate, edit, remove)")

@@ -68,6 +68,10 @@ export type Options = {
     imageEngine: string;
     videoEngine: string;
   };
+  agy?: { available: boolean; binary?: string };
+  ffmpeg?: { available: boolean };
+  macos?: { available: boolean; voices: (Choice & { language?: string })[]; defaultVoice: string };
+  downloadsFolder?: string;
   settings: Settings;
 };
 export type Job = {
@@ -83,6 +87,15 @@ export type Job = {
   error: string | null;
 };
 export type QueuedJob = { id: string; title: string; request: RenderRequest; queuedAt: number };
+export type ModelStickConfig = {
+  character: string;
+  accent_color: string;
+  scale: number;
+  accessories: string[];
+  use_face_photo: boolean;
+  svg_prop: string;
+};
+
 export type MyModel = {
   id: string;
   name: string;
@@ -92,8 +105,19 @@ export type MyModel = {
   personality?: string;
   defaultVoice?: string;
   source?: string;
+  stick?: ModelStickConfig;
   created: number;
   updated?: number;
+};
+export type ModelTask = {
+  id: string;
+  command: string;
+  label: string;
+  state: "running" | "done" | "failed";
+  startedAt: number;
+  finishedAt: number | null;
+  log: string[];
+  error: string | null;
 };
 export type MyModels = { folder: string; models: MyModel[]; changed?: MyModel };
 export type VideoConfig = {
@@ -173,6 +197,7 @@ export const api = {
   saveSettings: (settings: Settings) => call<Settings>("/settings", send("PUT", settings)),
   draftScript: (request: ScriptRequest) => call<{ script: DraftScript }>("/script", send("POST", request)),
   reviseScript: (request: ReviseScriptRequest) => call<{ script: DraftScript }>("/script/revise", send("POST", request)),
+  analyzeScriptAssets: (script: DraftScript) => call<ScriptAssetAnalysis>("/script/analyze-assets", send("POST", { script })),
   storyboards: () => call<{ storyboards: SavedStoryboard[] }>("/storyboards"),
   createStoryboard: (payload: CreateStoryboardPayload) => call<{ storyboard: SavedStoryboard; storyboards: SavedStoryboard[] }>("/storyboards", send("POST", payload)),
   updateStoryboard: (id: string, payload: UpdateStoryboardPayload) =>
@@ -205,6 +230,8 @@ export const api = {
   posterUrl: (name: string) => `/api${at(name)}/poster`,
   downloadUrl: (name: string) => `/api${at(name)}/file?download`,
   myModels: () => call<MyModels>("/models"),
+  modelTask: () => call<{ task: ModelTask | null }>("/models/task"),
+  clearModelTask: () => call<{ task: ModelTask | null }>("/models/task", send("DELETE")),
   addModel: (photo: File, fields: ModelFields) => {
     const form = new FormData();
     form.set("photo", photo);
@@ -212,6 +239,16 @@ export const api = {
     return call<MyModels>("/models", { method: "POST", body: form });
   },
   generateModel: (fields: ModelFields) => call<MyModels>("/models/generate", send("POST", fields)),
+  addStickmanModel: (payload: {
+    name: string;
+    kind: string;
+    description?: string;
+    personality?: string;
+    defaultVoice?: string;
+    stick?: Partial<ModelStickConfig>;
+  }) => call<MyModels>("/models/stickman", send("POST", payload)),
+  updateModelStick: (id: string, stick: Partial<ModelStickConfig>) =>
+    call<MyModels>(`${model(id)}/stick`, send("PUT", stick)),
   editModel: (id: string, fields: EditModelPayload) => call<MyModels>(model(id), send("PATCH", fields)),
   replaceModelPhoto: (id: string, photo: File, fields: ModelFields) => {
     const form = new FormData();
@@ -224,4 +261,81 @@ export const api = {
   watcherStatus: () => call<WatcherStatus>("/watcher"),
   startWatcher: (storyboardId: string, folder?: string) => call<WatcherStatus>("/watcher/start", send("POST", { storyboardId, folder })),
   stopWatcher: () => call<WatcherStatus>("/watcher/stop", send("POST")),
+  stickModels: () => call<{ stickModels: StickModel[]; props: SvgProp[] }>("/stick-models"),
+  saveStickModel: (payload: Partial<StickModel> & { name: string }) =>
+    call<{ model: StickModel; stickModels: StickModel[] }>("/stick-models", send("POST", payload)),
+  deleteStickModel: (id: string) =>
+    call<{ deleted: boolean; stickModels: StickModel[] }>(`/stick-models/${encodeURIComponent(id)}`, send("DELETE")),
+  generateSvgProps: (names: string[]) =>
+    call<{ saved: Record<string, string>; props: SvgProp[] }>("/sketches/generate", send("POST", { names })),
+  generateSvgBackgrounds: (names: string[]) =>
+    call<{ saved: Record<string, string>; backgrounds: unknown[] }>("/sketches/generate-backgrounds", send("POST", { names })),
+  generateCustomStickmanCharacter: (payload: {
+    name: string;
+    kind: string;
+    description?: string;
+    personality?: string;
+    accessories?: string[];
+  }) => call<MyModels>("/sketches/generate-character", send("POST", payload)),
+};
+
+export type StickModel = {
+  id: string;
+  name: string;
+  character: string;
+  accent_color: string;
+  scale: number;
+  accessories: string[];
+  default_voice: string;
+  personality: string;
+  created: number;
+  updated: number;
+};
+
+export type SvgProp = {
+  id: string;
+  source: "builtin" | "custom";
+  slot: string;
+  svg: string;
+};
+
+export type ScriptAssetCastItem = {
+  name: string;
+  exists: boolean;
+  modelId: string | null;
+  source: string;
+  kind: string;
+  character: string;
+  accessories: string[];
+  suggestedJson?: {
+    name: string;
+    kind: string;
+    description: string;
+    personality: string;
+    stick: { character: string; accent_color: string; accessories: string[]; use_face_photo: boolean };
+  };
+  suggestedPrompt?: string;
+};
+
+export type ScriptAssetPropItem = {
+  slug: string;
+  slot: "prop" | "accessory";
+  exists: boolean;
+  source: "builtin" | "custom" | "model" | "missing";
+  modelId?: string;
+};
+
+export type ScriptAssetAnalysis = {
+  cast: ScriptAssetCastItem[];
+  props: ScriptAssetPropItem[];
+  backgrounds?: { slug: string; exists: boolean; source: "builtin" | "custom" | "missing" }[];
+  enrichedSticks?: Record<string, unknown>[];
+  autoFeaturing: string[];
+  missingModels: ScriptAssetCastItem[];
+  missingProps: string[];
+  missingPropsJson: Record<string, string> | null;
+  missingPropsPrompt: string | null;
+  missingBackgrounds?: string[];
+  missingBackgroundsJson?: Record<string, string> | null;
+  missingBackgroundsPrompt?: string | null;
 };

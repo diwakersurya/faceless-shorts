@@ -114,6 +114,8 @@ export function RenderPlanPanel({
   forceReuseVisuals,
   onToggleForceReuse,
   onSelectScene,
+  onRegenerateScene,
+  busy = false,
 }: {
   plan: RenderPlan | null;
   isPending: boolean;
@@ -122,6 +124,8 @@ export function RenderPlanPanel({
   forceReuseVisuals: boolean;
   onToggleForceReuse?: (next: boolean) => void;
   onSelectScene?: (index: number) => void;
+  onRegenerateScene?: (sceneNumber: number) => void;
+  busy?: boolean;
 }) {
   const [expanded, setExpanded] = useState(true);
 
@@ -250,9 +254,8 @@ export function RenderPlanPanel({
             const iconStyle = sc.action === "reuse" ? s.iconReuse : sc.action === "regenerate" ? s.iconRegen : s.iconLocal;
             const badgeLabel = sc.action === "regenerate" && sc.paid ? "Regenerate (Paid AI)" : meta.label;
             return (
-              <button
+              <div
                 key={sc.index}
-                type="button"
                 {...stylex.props(s.row, onSelectScene && s.rowClickable)}
                 onClick={() => onSelectScene?.(sc.index - 1)}
               >
@@ -280,8 +283,23 @@ export function RenderPlanPanel({
                     </Text>
                   </VStack>
                 </div>
-                <Badge label={badgeLabel} variant={meta.variant} />
-              </button>
+                <HStack gap={2} align="center">
+                  <Badge label={badgeLabel} variant={meta.variant} />
+                  {onRegenerateScene && sc.engine !== "manual" && (
+                    <Button
+                      label={sc.hasExistingClip ? "Regenerate" : "Generate"}
+                      size="sm"
+                      variant="secondary"
+                      icon={<RefreshCw size={12} />}
+                      isDisabled={busy}
+                      onClick={(e) => {
+                        e?.stopPropagation?.();
+                        onRegenerateScene(sc.index);
+                      }}
+                    />
+                  )}
+                </HStack>
+              </div>
             );
           })}
         </div>

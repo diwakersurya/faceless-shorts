@@ -15,18 +15,65 @@ export const storyboardId = z.string().uuid();
 /** One of your models, as the Python tool names its folder. */
 export const modelId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/);
 
+export const flowIdSchema = z.enum(["faceless", "ai_video", "stickman"]);
+export type FlowId = z.infer<typeof flowIdSchema>;
+export const speechModeSchema = z.enum(["narrator", "dialogue"]);
+export type SpeechMode = z.infer<typeof speechModeSchema>;
+
+export const explainerSchema = z
+  .object({
+    template: z.enum(["callout", "comparison", "chart", "stat", "flow", "checklist"]).optional(),
+    theme: z.enum(["paper", "chalkboard", "slate"]).optional(),
+    hostPose: z.string().max(32).optional(),
+    icon: z.string().max(40).optional(),
+    headline: z.string().max(120).optional(),
+    triggerWord: z.string().max(40).optional(),
+  })
+  .passthrough()
+  .nullable()
+  .optional();
+
 /** The five steps the Python tool reports as "[n/5]". */
 export const STAGES = ["Voiceover", "Visuals", "Subtitles", "Audio", "Final assembly"] as const;
+
+export const stickActorSchema = z
+  .object({
+    name: z.string().max(40).optional(),
+    model: z.string().max(40).nullable().optional(),
+    action: z.string().max(40).optional(),
+    character: z.string().max(24).nullable().optional(),
+    bubble: z.string().max(60).nullable().optional(),
+    accessories: z.array(z.string().max(40)).max(6).optional(),
+    prop: z.string().max(40).nullable().optional(),
+    accent_color: z.string().max(20).nullable().optional(),
+  })
+  .passthrough();
 
 export const stickSchema = z
   .object({
     action: z.string().max(40).optional(),
-    other: z.string().max(40).optional(),
-    character: z.string().max(24).optional(),
-    other_character: z.string().max(24).optional(),
-    bubble: z.string().max(60).optional(),
-    other_bubble: z.string().max(60).optional(),
-    headline: z.string().max(160).optional(),
+    other: z.string().max(40).nullable().optional(),
+    character: z.string().max(24).nullable().optional(),
+    other_character: z.string().max(24).nullable().optional(),
+    bubble: z.string().max(60).nullable().optional(),
+    other_bubble: z.string().max(60).nullable().optional(),
+    headline: z.string().max(160).nullable().optional(),
+    background: z.string().max(40).nullable().optional(),
+    setting: z.string().max(40).nullable().optional(),
+    objects: z.array(z.string().max(40)).max(6).optional(),
+    props: z.array(z.string().max(40)).max(6).optional(),
+    actors: z.array(stickActorSchema).max(6).optional(),
+  })
+  .passthrough()
+  .nullable()
+  .optional();
+
+export const blenderSchema = z
+  .object({
+    action: z.string().max(40).optional(),
+    camera: z.string().max(40).optional(),
+    mood: z.string().max(40).optional(),
+    set_name: z.string().max(120).optional(),
   })
   .nullable()
   .optional();
@@ -38,6 +85,8 @@ export const sceneSchema = z.object({
   motion: z.string().max(60).default("punch_zoom_in"),
   duration_estimate: z.number().positive().max(60).optional(),
   stick: stickSchema,
+  explainer: explainerSchema,
+  blender: blenderSchema,
   featuring: z.array(modelId).max(10).nullable().optional(),
   seed: z.number().int().min(0).max(2147483647).nullable().optional(),
   video_engine: key.nullable().optional(),
@@ -64,8 +113,9 @@ export type DraftScript = z.infer<typeof draftScriptSchema>;
 export const reviseScriptSchema = z.object({
   script: draftScriptSchema,
   feedback: z.string().trim().min(2, "Enter feedback for how to improve the storyboard").max(1500),
+  flow: flowIdSchema.optional(),
   language: key.default("en"),
-  scriptEngine: key.default("auto"),
+  scriptEngine: key.default("agy"),
   scriptModel: z.string().trim().max(120).default(""),
   stickman: z.boolean().default(false),
   dialogue: z.boolean().default(false),
@@ -77,8 +127,9 @@ export const scriptRequestSchema = z.object({
   source: z.enum(["topic", "preset"]),
   topic: z.string().trim().max(1500).default(""),
   preset: z.string().default(""),
+  flow: flowIdSchema.optional(),
   language: key.default("en"),
-  scriptEngine: key.default("auto"),
+  scriptEngine: key.default("agy"),
   scriptModel: z.string().trim().max(120).default(""),
   sceneCount: z.number().int().min(2).max(12).nullable().optional(),
   tone: z.string().trim().max(200).default(""),
@@ -90,6 +141,8 @@ export type ScriptRequest = z.infer<typeof scriptRequestSchema>;
 
 export const createStoryboardSchema = z.object({
   name: z.string().trim().min(1).max(160).optional(),
+  flow: flowIdSchema.optional(),
+  speechMode: speechModeSchema.optional(),
   parentId: storyboardId.nullable().optional(),
   sourceProject: projectName.nullable().optional(),
   variantLabel: z.string().trim().max(60).optional(),
@@ -110,6 +163,8 @@ export type CreateStoryboardPayload = z.infer<typeof createStoryboardSchema>;
 
 export const updateStoryboardSchema = z.object({
   name: z.string().trim().min(1).max(160).optional(),
+  flow: flowIdSchema.optional(),
+  speechMode: speechModeSchema.optional(),
   variantLabel: z.string().trim().max(60).optional(),
   storyBrief: z.string().trim().max(1500).optional(),
   language: key.optional(),
@@ -222,5 +277,6 @@ export const settings = z.object({
     .max(300)
     .regex(/^\S*$/, "A HeyGen API key has no spaces in it")
     .optional(),
+  downloadsFolder: z.string().trim().max(300).optional(),
 });
 export type Settings = z.infer<typeof settings>;

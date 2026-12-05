@@ -28,7 +28,7 @@ import {
   videoName,
   watcherStartSchema,
 } from "./shared/schema";
-import { StoryboardStore } from "./storyboards";
+import { StoryboardStore, inferFlow } from "./storyboards";
 import { ClipInboxWatcher, WATCHABLE_CLIP_EXTS, buildStandaloneVeoPrompt } from "./watcher";
 import app from "./web/index.html";
 
@@ -40,6 +40,44 @@ const PROJECTS = join(OUTPUT, ".projects");
 const PREVIEWS = join(OUTPUT, ".previews");
 const CONFIG = join(UI, "config.json");
 const storyboards = new StoryboardStore(join(OUTPUT, ".faceless.sqlite"));
+await autoOrganizeFlows();
+
+/** Sorts storyboards saved before flows were tracked into the flow they were made in, from their render files. */
+async function autoOrganizeFlows() {
+  const unsorted = storyboards.listUnsorted();
+  if (!unsorted.length) return;
+  const exportEngines = new Map<string, string>(); // project folder -> videoEngine of its newest export
+  const exports = existsSync(OUTPUT) ? (await readdir(OUTPUT)).filter((n) => n.endsWith("_project.json")) : [];
+  exports.sort((a, b) => a.slice(-28).localeCompare(b.slice(-28))); // by the "YYYYMMDD-HHMMSS_project.json" suffix, oldest first
+  for (const name of exports) {
+    const data = await Bun.file(join(OUTPUT, name)).json().catch(() => null);
+    const dir = typeof data?.project_dir === "string" ? basename(data.project_dir) : "";
+    const engine = data?.settings?.videoEngine;
+    if (dir && typeof engine === "string") exportEngines.set(dir, engine); // oldest first, so the newest export wins
+  }
+  for (const sb of unsorted) {
+    // Only the old default ("faceless") is in doubt; any other flow was picked on purpose.
+    if (sb.flow !== "faceless") {
+      storyboards.setFlow(sb.id, sb.flow);
+      continue;
+    }
+    const projDir = `sb-${sb.id.slice(0, 12)}`;
+    const dir = join(PROJECTS, projDir);
+    const manifest = await Bun.file(join(dir, "visual_manifest.json")).json().catch(() => ({}));
+    const manifestEngines = Object.values(manifest as Record<string, { video_engine?: unknown; inputs?: { video_engine?: unknown } }>)
+      .map((e) => e?.video_engine ?? e?.inputs?.video_engine)
+      .filter((v): v is string => typeof v === "string");
+    const files = existsSync(dir) ? await readdir(dir) : [];
+    const flow = inferFlow({
+      manifestEngines,
+      exportEngine: exportEngines.get(projDir) ?? null,
+      sceneEngines: sb.script.scenes.map((sc) => sc.video_engine).filter((v): v is string => typeof v === "string" && v.length > 0),
+      hasClipsWithoutImages: files.some((f) => f.startsWith("clip_scene_")) && !files.some((f) => /^(image|styled)_scene_/.test(f)),
+    });
+    storyboards.setFlow(sb.id, flow);
+    console.log(`[flows] ${sb.name}${sb.variantLabel ? ` — ${sb.variantLabel}` : ""}: ${flow}`);
+  }
+}
 
 const defaults = {
   port: 4780,
@@ -327,6 +365,75 @@ async function renderPlan(req: RenderRequest) {
   }
 }
 
+async function runPythonJson<T>(args: string[], errFallback: string): Promise<T> {
+  const proc = Bun.spawn([cfg.python, ...args], { cwd: REPO, env: pythonEnv(), stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  if (code !== 0) throw fail(400, lastLine(stderr) || errFallback);
+  return JSON.parse(stdout) as T;
+}
+
+async function runTrackedPythonJson<T>(command: string, label: string, args: string[], errFallback: string): Promise<T> {
+  const task: ModelTask = {
+    id: crypto.randomUUID(),
+    command,
+    label,
+    state: "running",
+    startedAt: Date.now(),
+    finishedAt: null,
+    log: [`$ python ${args.map((a) => (a.length > 90 ? a.slice(0, 90) + "…" : a)).join(" ")}`],
+    error: null,
+  };
+  currentModelTask = task;
+  broadcastModelTaskNow();
+
+  const proc = Bun.spawn([cfg.python, ...args], { cwd: REPO, env: pythonEnv(), stdout: "pipe", stderr: "pipe" });
+  const stderrChunks: string[] = [];
+  const pumpStderr = (async () => {
+    const reader = proc.stderr.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk = decoder.decode(value, { stream: true });
+      stderrChunks.push(chunk);
+      buf += chunk;
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() ?? "";
+      for (const rawLine of lines) {
+        const ln = rawLine.trimEnd();
+        if (!ln) continue;
+        task.log.push(ln);
+        if (task.log.length > 400) task.log.splice(0, task.log.length - 400);
+      }
+      scheduleModelTaskBroadcast();
+    }
+    const tail = (buf + decoder.decode()).trim();
+    if (tail) {
+      task.log.push(tail);
+      if (task.log.length > 400) task.log.splice(0, task.log.length - 400);
+    }
+  })();
+
+  const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited, pumpStderr]).then(
+    ([out, exitCode]) => [out, exitCode] as const,
+  );
+  const stderr = stderrChunks.join("");
+  if (code !== 0) {
+    const msg = lastLine(stderr) || errFallback;
+    task.state = "failed";
+    task.finishedAt = Date.now();
+    task.error = msg;
+    broadcastModelTaskNow();
+    throw fail(400, msg);
+  }
+  task.state = "done";
+  task.finishedAt = Date.now();
+  task.log.push("[done] Completed successfully.");
+  broadcastModelTaskNow();
+  return JSON.parse(stdout) as T;
+}
+
 // ------------------------------------------------------------------ draft script + voice preview + uploads
 async function draftScript(req: ScriptRequest) {
   const args = [
@@ -335,19 +442,21 @@ async function draftScript(req: ScriptRequest) {
     "script",
     req.source === "preset" ? `--niche=${req.preset}` : `--topic=${req.topic}`,
     `--language=${req.language}`,
-    `--script-engine=${req.scriptEngine}`,
-    ...(req.scriptModel ? [`--script-model=${req.scriptModel}`] : []),
+    "--script-engine=agy",
     ...(req.sceneCount ? [`--scenes=${req.sceneCount}`] : []),
     ...(req.tone ? [`--tone=${req.tone}`] : []),
-    ...(req.stickman ? ["--stickman"] : []),
+    ...(req.flow ? [`--flow=${req.flow}`] : []),
+    ...(req.stickman || req.flow === "stickman" ? ["--stickman"] : []),
     ...(req.dialogue ? ["--dialogue"] : []),
     ...(req.featuring?.length ? [`--featuring=${req.featuring.join(",")}`] : []),
     "--json",
   ];
-  const proc = Bun.spawn([cfg.python, ...args], { cwd: REPO, env: pythonEnv(), stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  if (code !== 0) throw fail(400, lastLine(stderr) || "Could not draft the script.");
-  return JSON.parse(stdout) as DraftScript;
+  return runTrackedPythonJson<DraftScript>(
+    "script",
+    `Generate Storyboard via agy CLI`,
+    args,
+    "Could not draft the script.",
+  );
 }
 
 async function reviseScript(req: ReviseScriptRequest) {
@@ -361,17 +470,19 @@ async function reviseScript(req: ReviseScriptRequest) {
       `--script-json=${tmpPath}`,
       `--feedback=${req.feedback}`,
       `--language=${req.language}`,
-      `--script-engine=${req.scriptEngine}`,
-      ...(req.scriptModel ? [`--script-model=${req.scriptModel}`] : []),
-      ...(req.stickman ? ["--stickman"] : []),
+      "--script-engine=agy",
+      ...(req.flow ? [`--flow=${req.flow}`] : []),
+      ...(req.stickman || req.flow === "stickman" ? ["--stickman"] : []),
       ...(req.dialogue ? ["--dialogue"] : []),
       ...(req.featuring?.length ? [`--featuring=${req.featuring.join(",")}`] : []),
       "--json",
     ];
-    const proc = Bun.spawn([cfg.python, ...args], { cwd: REPO, env: pythonEnv(), stdout: "pipe", stderr: "pipe" });
-    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-    if (code !== 0) throw fail(400, lastLine(stderr) || "Could not revise the storyboard.");
-    return JSON.parse(stdout) as DraftScript;
+    return await runTrackedPythonJson<DraftScript>(
+      "revise",
+      `Revise Storyboard via agy CLI`,
+      args,
+      "Could not revise the storyboard.",
+    );
   } finally {
     await rm(tmpPath, { force: true });
   }
@@ -708,12 +819,134 @@ let modelsFolder: string | null = null;
 const PHOTO_TYPES: Record<string, string> = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp" };
 const MAX_PHOTO = 20_000_000;
 
+type ModelTask = {
+  id: string;
+  command: string;
+  label: string;
+  state: "running" | "done" | "failed";
+  startedAt: number;
+  finishedAt: number | null;
+  log: string[];
+  error: string | null;
+};
+
+let currentModelTask: ModelTask | null = null;
+let modelTaskBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function broadcastModelTaskNow() {
+  if (modelTaskBroadcastTimer) {
+    clearTimeout(modelTaskBroadcastTimer);
+    modelTaskBroadcastTimer = null;
+  }
+  broadcast({ type: "model_task", task: currentModelTask });
+}
+
+function scheduleModelTaskBroadcast() {
+  if (modelTaskBroadcastTimer) return;
+  modelTaskBroadcastTimer = setTimeout(() => {
+    modelTaskBroadcastTimer = null;
+    broadcast({ type: "model_task", task: currentModelTask });
+  }, 100);
+}
+
+function describeModelCommand(args: string[]): string {
+  const cmd = args[0] || "models";
+  const target = args[1] && !args[1].startsWith("--") ? ` (${args[1]})` : "";
+  switch (cmd) {
+    case "generate":
+      return "Generate AI Model Portrait via agy CLI";
+    case "add":
+      return "Add Model & Auto-Describe via agy CLI";
+    case "edit":
+      return args.some((a) => a.startsWith("--edit-prompt=") || a === "--regenerate")
+        ? `Refine Model Portrait via agy CLI${target}`
+        : `Update Model${target}`;
+    default:
+      return `Model task: ${cmd}${target}`;
+  }
+}
+
 async function myModels(args: string[] = ["list"]) {
-  const proc = Bun.spawn([cfg.python, "-m", "faceless_shorts", "models", ...args, "--json"], { cwd: REPO, env: pythonEnv(), stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  if (code !== 0) throw fail(400, lastLine(stderr) || "The model could not be saved.");
+  const cmdName = args[0] || "list";
+  const trackLive = cmdName !== "list";
+  let task: ModelTask | null = null;
+  if (trackLive) {
+    task = {
+      id: crypto.randomUUID(),
+      command: cmdName,
+      label: describeModelCommand(args),
+      state: "running",
+      startedAt: Date.now(),
+      finishedAt: null,
+      log: [`$ python -m faceless_shorts models ${args.map((a) => (a.length > 80 ? a.slice(0, 80) + "…" : a)).join(" ")}`],
+      error: null,
+    };
+    currentModelTask = task;
+    broadcastModelTaskNow();
+  }
+
+  const proc = Bun.spawn([cfg.python, "-m", "faceless_shorts", "models", ...args, "--json"], {
+    cwd: REPO,
+    env: pythonEnv(),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const stderrChunks: string[] = [];
+  const pumpStderr = (async () => {
+    const reader = proc.stderr.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk = decoder.decode(value, { stream: true });
+      stderrChunks.push(chunk);
+      if (task) {
+        buf += chunk;
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? "";
+        for (const rawLine of lines) {
+          const ln = rawLine.trimEnd();
+          if (!ln) continue;
+          task.log.push(ln);
+          if (task.log.length > 400) task.log.splice(0, task.log.length - 400);
+        }
+        scheduleModelTaskBroadcast();
+      }
+    }
+    const tail = (buf + decoder.decode()).trim();
+    if (tail && task) {
+      task.log.push(tail);
+      if (task.log.length > 400) task.log.splice(0, task.log.length - 400);
+    }
+  })();
+
+  const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited, pumpStderr]).then(
+    ([out, exitCode]) => [out, exitCode] as const,
+  );
+  const stderr = stderrChunks.join("");
+
+  if (code !== 0) {
+    const msg = lastLine(stderr) || "The model could not be saved.";
+    if (task) {
+      task.state = "failed";
+      task.finishedAt = Date.now();
+      task.error = msg;
+      broadcastModelTaskNow();
+    }
+    throw fail(400, msg);
+  }
+
+  if (task) {
+    task.state = "done";
+    task.finishedAt = Date.now();
+    task.log.push("[done] Completed successfully.");
+    broadcastModelTaskNow();
+  }
+
   const answer = JSON.parse(stdout) as { folder: string; models: MyModel[]; changed?: MyModel };
-  modelsFolder = answer.folder;
+  if (answer.folder) modelsFolder = answer.folder;
   return answer;
 }
 
@@ -833,6 +1066,7 @@ const server = Bun.serve({
     "/": app,
     "/studio": app,
     "/studio/:step": app,
+    "/storyboards": app,
     "/models": app,
     "/models/:id": app,
     "/exports": app,
@@ -846,7 +1080,7 @@ const server = Bun.serve({
     },
     "/api/settings": {
       PUT: api(async (req) => {
-        const { geminiKey, heygenKey } = await body(req, settingsSchema);
+        const { geminiKey, heygenKey, downloadsFolder } = await body(req, settingsSchema);
         const keyArgs: string[] = [];
         const stdinLines: string[] = [];
         if (geminiKey !== undefined) {
@@ -856,6 +1090,9 @@ const server = Bun.serve({
         if (heygenKey !== undefined) {
           keyArgs.push("--heygen-key=-");
           stdinLines.push(heygenKey);
+        }
+        if (downloadsFolder !== undefined) {
+          keyArgs.push(`--downloads-folder=${downloadsFolder}`);
         }
         const proc = Bun.spawn([cfg.python, "-m", "faceless_shorts", "config", ...keyArgs], {
           cwd: REPO,
@@ -876,6 +1113,21 @@ const server = Bun.serve({
     },
     "/api/script/revise": {
       POST: api(async (req) => json({ script: await reviseScript(await body(req, reviseScriptSchema)) })),
+    },
+    "/api/script/analyze-assets": {
+      POST: api(async (req) => {
+        const raw = (await req.json()) as { script?: unknown };
+        const scriptObj = raw?.script && typeof raw.script === "object" ? raw.script : raw;
+        const res = await runPythonJson(
+          [
+            "-c",
+            "import json, sys; from faceless_shorts import sketch_assets; print(json.dumps(sketch_assets.analyze_script_assets(json.loads(sys.argv[1]))))",
+            JSON.stringify(scriptObj ?? {}),
+          ],
+          "Could not analyze script assets.",
+        );
+        return json(res);
+      }),
     },
     "/api/plan": {
       POST: api(async (req) => json(await renderPlan(await body(req, renderRequest)))),
@@ -1028,6 +1280,48 @@ const server = Bun.serve({
         return json(answer);
       }),
     },
+    "/api/models/stickman": {
+      POST: api(async (req) => {
+        const raw = (await req.json()) as Record<string, unknown>;
+        const payload = JSON.stringify({
+          name: String(raw.name ?? ""),
+          kind: String(raw.kind ?? "man"),
+          description: String(raw.description ?? ""),
+          personality: String(raw.personality ?? ""),
+          default_voice: String(raw.defaultVoice ?? raw.default_voice ?? ""),
+          stick: raw.stick && typeof raw.stick === "object" ? raw.stick : {},
+        });
+        await runPythonJson(
+          [
+            "-c",
+            "import json, sys; from faceless_shorts import my_models; d=json.loads(sys.argv[1]); m=my_models.add_stickman(d['name'], d['kind'], description=d['description'], personality=d['personality'], default_voice=d['default_voice'], stick=d['stick']); print(json.dumps(m.to_json()))",
+            payload,
+          ],
+          "Could not create stickman model.",
+        );
+        const answer = await myModels();
+        broadcast({ type: "models", data: answer });
+        return json(answer, 201);
+      }),
+    },
+    "/api/models/:id/stick": {
+      PUT: api(async (req) => {
+        const id = modelParam(req);
+        const raw = (await req.json()) as Record<string, unknown>;
+        await runPythonJson(
+          [
+            "-c",
+            "import json, sys; from faceless_shorts import my_models; m=my_models.edit(sys.argv[1], stick=json.loads(sys.argv[2])); print(json.dumps(m.to_json()))",
+            id,
+            JSON.stringify(raw),
+          ],
+          "Could not update stickman representation.",
+        );
+        const answer = await myModels();
+        broadcast({ type: "models", data: answer });
+        return json(answer);
+      }),
+    },
     "/api/models/:id": {
       PATCH: api(async (req) => {
         const answer = await editModel(req);
@@ -1040,6 +1334,16 @@ const server = Bun.serve({
         return json(answer);
       }),
     },
+    "/api/models/task": {
+      GET: api(() => json({ task: currentModelTask })),
+      DELETE: api(() => {
+        if (currentModelTask?.state !== "running") {
+          currentModelTask = null;
+          broadcastModelTaskNow();
+        }
+        return json({ task: currentModelTask });
+      }),
+    },
     "/api/models/:id/photo": { GET: api(async (req) => new Response(Bun.file(await modelPhoto(modelParam(req))), { headers: { "cache-control": "private, max-age=31536000, immutable" } })) },
     "/api/videos/:name": {
       DELETE: api(async (req) => {
@@ -1050,6 +1354,92 @@ const server = Bun.serve({
         await rm(join(OUTPUT, ".posters", req.params.name!.replace(/\.mp4$/, ".jpg")), { force: true });
         broadcast({ type: "videos" });
         return json({ deleted: req.params.name });
+      }),
+    },
+    "/api/stick-models": {
+      GET: api(async () => {
+        const res = await runPythonJson<{ stickModels: unknown[]; props: unknown[] }>(
+          ["-c", "import json; from faceless_shorts import sketch_assets; print(json.dumps({'stickModels': [m.to_dict() for m in sketch_assets.list_stick_models()], 'props': sketch_assets.list_props()}))"],
+          "Could not load stickman models and SVG props.",
+        );
+        return json(res);
+      }),
+      POST: api(async (req) => {
+        const raw = (await req.json()) as Record<string, unknown>;
+        const payload = JSON.stringify({
+          name: String(raw.name ?? ""),
+          model_id: raw.id ? String(raw.id) : null,
+          character: String(raw.character ?? "default"),
+          accent_color: String(raw.accent_color ?? "#D44032"),
+          scale: Number(raw.scale ?? 1.0),
+          accessories: Array.isArray(raw.accessories) ? raw.accessories.map(String) : [],
+          default_voice: String(raw.default_voice ?? ""),
+          personality: String(raw.personality ?? ""),
+        });
+        const res = await runPythonJson<{ model: unknown; stickModels: unknown[] }>(
+          ["-c", "import json, sys; from faceless_shorts import sketch_assets; d=json.loads(sys.argv[1]); m=sketch_assets.save_stick_model(d['name'], model_id=d['model_id'], character=d['character'], accent_color=d['accent_color'], scale=d['scale'], accessories=d['accessories'], default_voice=d['default_voice'], personality=d['personality']); print(json.dumps({'model': m.to_dict(), 'stickModels': [x.to_dict() for x in sketch_assets.list_stick_models()]}))", payload],
+          "Could not save stickman model.",
+        );
+        return json(res, 201);
+      }),
+    },
+    "/api/stick-models/:id": {
+      DELETE: api(async (req) => {
+        const id = req.params.id ?? "";
+        const res = await runPythonJson<{ deleted: boolean; stickModels: unknown[] }>(
+          ["-c", "import json, sys; from faceless_shorts import sketch_assets; ok=sketch_assets.delete_stick_model(sys.argv[1]); print(json.dumps({'deleted': ok, 'stickModels': [x.to_dict() for x in sketch_assets.list_stick_models()]}))", id],
+          "Could not delete stickman model.",
+        );
+        return json(res);
+      }),
+    },
+    "/api/sketches/generate": {
+      POST: api(async (req) => {
+        const raw = (await req.json()) as { names?: unknown };
+        const names = Array.isArray(raw.names) ? raw.names.map((n) => String(n).trim()).filter(Boolean) : [];
+        if (!names.length) throw fail(400, "Provide at least one prop name to generate.");
+        const res = await runTrackedPythonJson<{ saved: Record<string, string>; props: unknown[] }>(
+          "sketches",
+          `Generate SVG Props via agy CLI (${names.slice(0, 4).join(", ")})`,
+          ["-c", "import json, sys; from faceless_shorts import sketch_assets; saved=sketch_assets.generate_svg_props_batch(json.loads(sys.argv[1])); print(json.dumps({'saved': saved, 'props': sketch_assets.list_props()}))", JSON.stringify(names)],
+          "Could not generate SVG props.",
+        );
+        return json(res);
+      }),
+    },
+    "/api/sketches/generate-backgrounds": {
+      POST: api(async (req) => {
+        const raw = (await req.json()) as { names?: unknown };
+        const names = Array.isArray(raw.names) ? raw.names.map((n) => String(n).trim()).filter(Boolean) : [];
+        if (!names.length) throw fail(400, "Provide at least one background scene name to generate.");
+        const res = await runTrackedPythonJson<{ saved: Record<string, string>; backgrounds: unknown[] }>(
+          "sketches",
+          `Generate SVG Backgrounds via agy CLI (${names.slice(0, 4).join(", ")})`,
+          ["-c", "import json, sys; from faceless_shorts import sketch_assets; saved=sketch_assets.generate_backgrounds_batch(json.loads(sys.argv[1])); print(json.dumps({'saved': saved, 'backgrounds': sketch_assets.list_custom_backgrounds()}))", JSON.stringify(names)],
+          "Could not generate SVG background scenes.",
+        );
+        return json(res);
+      }),
+    },
+    "/api/sketches/generate-character": {
+      POST: api(async (req) => {
+        const raw = (await req.json()) as Record<string, unknown>;
+        const payload = JSON.stringify({
+          name: String(raw.name ?? ""),
+          kind: String(raw.kind ?? "man"),
+          description: String(raw.description ?? ""),
+          personality: String(raw.personality ?? ""),
+          accessories: Array.isArray(raw.accessories) ? raw.accessories.map(String) : [],
+        });
+        await runTrackedPythonJson(
+          "sketches",
+          `Generate Custom Stickman Character via agy CLI (${String(raw.name ?? "character")})`,
+          ["-c", "import json, sys; from faceless_shorts import sketch_assets; d=json.loads(sys.argv[1]); res=sketch_assets.generate_character_archetype_and_model(d['name'], kind=d['kind'], description=d['description'], personality=d['personality'], accessories=d['accessories']); print(json.dumps(res))", payload],
+          "Could not generate custom stickman character.",
+        );
+        const answer = await myModels();
+        broadcast({ type: "models", data: answer });
+        return json(answer, 201);
       }),
     },
     "/api/videos/:name/project": { GET: api(async (req) => json(await videoProject(req.params.name))) },
@@ -1076,6 +1466,9 @@ const server = Bun.serve({
     open(ws) {
       sockets.add(ws);
       ws.send(JSON.stringify({ type: "job", job, queue }));
+      if (currentModelTask) {
+        ws.send(JSON.stringify({ type: "model_task", task: currentModelTask }));
+      }
     },
     message() {
       // Server-push channel; client commands go through typed HTTP routes.

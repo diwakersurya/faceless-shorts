@@ -179,7 +179,7 @@ export function RenderProgress({ job, queue = [] }: { job: Job; queue?: QueuedJo
       )}
 
       {logOpen && (
-        <Dialog isOpen={logOpen} onOpenChange={setLogOpen} aria-label="Render logs">
+        <Dialog isOpen={logOpen} onOpenChange={setLogOpen} aria-label="Render logs" width={960} maxHeight="88dvh">
           <Layout
             header={
               <HStack justify="between" align="center" gap={2} style={{ padding: "var(--spacing-4)" }}>

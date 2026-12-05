@@ -62,7 +62,7 @@ export function buildArgs(req: RenderRequest, outputPath: string, extra: ExtraRe
     ...(req.forceReuseVisuals ? ["--force-reuse-visuals"] : []),
     ...(req.useVideoAudio ? ["--use-video-audio"] : []),
     ...(req.regenerateScenes?.length ? req.regenerateScenes.map((n) => `--regenerate-scene=${n}`) : []),
-    `--script-engine=${req.scriptEngine}`,
+    "--script-engine=agy",
     ...(req.scriptModel ? [`--script-model=${req.scriptModel}`] : []),
     `--tts-engine=${req.ttsEngine}`,
     `--engine=${req.imageEngine}`,

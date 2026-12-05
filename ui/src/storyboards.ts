@@ -2,11 +2,14 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { DraftScript } from "./shared/schema";
+import type { DraftScript, FlowId, SpeechMode } from "./shared/schema";
 
 export type SavedStoryboard = {
   id: string;
   name: string;
+  flow: FlowId;
+  /** null = never chosen; the studio falls back to the flow's default. */
+  speechMode: SpeechMode | null;
   parentId: string | null;
   variantLabel: string;
   storyBrief: string;
@@ -21,6 +24,9 @@ export type SavedStoryboard = {
 type Row = {
   id: string;
   name: string;
+  flow?: string;
+  speech_mode?: string;
+  flow_set?: number;
   parent_id: string | null;
   variant_label: string;
   story_brief: string;
@@ -34,6 +40,8 @@ type Row = {
 
 export type CreateStoryboardInput = {
   name?: string;
+  flow?: FlowId;
+  speechMode?: SpeechMode;
   parentId?: string | null;
   variantLabel?: string;
   storyBrief?: string;
@@ -45,6 +53,8 @@ export type CreateStoryboardInput = {
 
 export type UpdateStoryboardInput = {
   name?: string;
+  flow?: FlowId;
+  speechMode?: SpeechMode;
   variantLabel?: string;
   storyBrief?: string;
   language?: string;
@@ -53,10 +63,16 @@ export type UpdateStoryboardInput = {
   script?: DraftScript;
 };
 
+function normalizeFlow(raw: unknown): FlowId {
+  return raw === "ai_video" || raw === "stickman" || raw === "faceless" ? raw : "faceless";
+}
+
 function toRecord(row: Row): SavedStoryboard {
   return {
     id: row.id,
     name: row.name,
+    flow: normalizeFlow(row.flow),
+    speechMode: row.speech_mode === "narrator" || row.speech_mode === "dialogue" ? row.speech_mode : null,
     parentId: row.parent_id,
     variantLabel: row.variant_label,
     storyBrief: row.story_brief,
@@ -67,6 +83,33 @@ function toRecord(row: Row): SavedStoryboard {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+/** What a storyboard's saved files say about how it was made, newest evidence first. */
+export type FlowSignals = {
+  manifestEngines: string[]; // video_engine of each scene in the last render (visual_manifest.json)
+  exportEngine: string | null; // videoEngine of the newest export of this storyboard
+  sceneEngines: string[]; // per-scene video_engine overrides in the script
+  hasClipsWithoutImages: boolean; // scene clips but no still images = clips came from a video engine
+};
+
+function flowOfEngine(engine: string): FlowId {
+  if (engine === "none") return "faceless";
+  if (engine === "stickman") return "stickman";
+  return "ai_video";
+}
+
+function mostCommon(values: string[]): string | null {
+  const counts = new Map<string, number>();
+  for (const v of values) counts.set(v, (counts.get(v) ?? 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+}
+
+/** Infers the flow a storyboard was made in from its creation parameters; faceless when nothing says otherwise. */
+export function inferFlow(s: FlowSignals): FlowId {
+  const engine = mostCommon(s.manifestEngines) ?? s.exportEngine ?? mostCommon(s.sceneEngines);
+  if (engine) return flowOfEngine(engine);
+  return s.hasClipsWithoutImages ? "ai_video" : "faceless";
 }
 
 export class StoryboardStore {
@@ -80,6 +123,9 @@ export class StoryboardStore {
       CREATE TABLE IF NOT EXISTS storyboards (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
+        flow TEXT NOT NULL DEFAULT 'faceless',
+        speech_mode TEXT NOT NULL DEFAULT '',
+        flow_set INTEGER NOT NULL DEFAULT 0,
         parent_id TEXT,
         variant_label TEXT NOT NULL DEFAULT '',
         story_brief TEXT NOT NULL DEFAULT '',
@@ -93,6 +139,23 @@ export class StoryboardStore {
       CREATE INDEX IF NOT EXISTS idx_storyboards_updated ON storyboards(updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_storyboards_parent ON storyboards(parent_id);
     `);
+    // Safe migration for existing SQLite databases created before `flow` tagging.
+    try {
+      this.db.run("ALTER TABLE storyboards ADD COLUMN flow TEXT NOT NULL DEFAULT 'faceless'");
+    } catch {
+      // Column already exists
+    }
+    // flow_set = 0: flow was never chosen (rows saved before flows were tracked) and is inferred on start.
+    try {
+      this.db.run("ALTER TABLE storyboards ADD COLUMN flow_set INTEGER NOT NULL DEFAULT 0");
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.run("ALTER TABLE storyboards ADD COLUMN speech_mode TEXT NOT NULL DEFAULT ''");
+    } catch {
+      // Column already exists
+    }
   }
 
   list(): SavedStoryboard[] {
@@ -109,16 +172,20 @@ export class StoryboardStore {
     const now = Math.floor(Date.now() / 1000);
     const id = crypto.randomUUID();
     const name = (input.name || input.script.title || "Untitled Storyboard").trim().slice(0, 160);
+    const flow = normalizeFlow(input.flow);
     const variantLabel = (input.variantLabel || "").trim().slice(0, 60);
     this.db
       .query(
         `INSERT INTO storyboards
-          (id, name, parent_id, variant_label, story_brief, language, script_engine, script_model, script_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (id, name, flow, flow_set, speech_mode, parent_id, variant_label, story_brief, language, script_engine, script_model, script_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         name,
+        flow,
+        input.flow ? 1 : 0,
+        input.speechMode ?? "",
         input.parentId ?? null,
         variantLabel,
         (input.storyBrief || "").trim().slice(0, 1500),
@@ -138,6 +205,8 @@ export class StoryboardStore {
     const now = Math.floor(Date.now() / 1000);
     const nextScript = patch.script ?? existing.script;
     const nextName = (patch.name ?? existing.name ?? nextScript.title).trim().slice(0, 160);
+    const nextFlow = patch.flow ? normalizeFlow(patch.flow) : existing.flow;
+    const nextSpeech = patch.speechMode ?? existing.speechMode ?? "";
     const nextVariant = (patch.variantLabel ?? existing.variantLabel).trim().slice(0, 60);
     const nextBrief = (patch.storyBrief ?? existing.storyBrief).trim().slice(0, 1500);
     const nextLang = patch.language ?? existing.language;
@@ -146,10 +215,10 @@ export class StoryboardStore {
     this.db
       .query(
         `UPDATE storyboards
-         SET name = ?, variant_label = ?, story_brief = ?, language = ?, script_engine = ?, script_model = ?, script_json = ?, updated_at = ?
+         SET name = ?, flow = ?, flow_set = flow_set | ?, speech_mode = ?, variant_label = ?, story_brief = ?, language = ?, script_engine = ?, script_model = ?, script_json = ?, updated_at = ?
          WHERE id = ?`,
       )
-      .run(nextName, nextVariant, nextBrief, nextLang, nextEngine, nextModel, JSON.stringify(nextScript), now, id);
+      .run(nextName, nextFlow, patch.flow ? 1 : 0, nextSpeech, nextVariant, nextBrief, nextLang, nextEngine, nextModel, JSON.stringify(nextScript), now, id);
     return this.get(id);
   }
 
@@ -163,6 +232,8 @@ export class StoryboardStore {
     const label = (variantLabel || "").trim() || `Variant ${(countRow?.n ?? 1) + 1}`;
     return this.create({
       name: source.name,
+      flow: source.flow,
+      speechMode: source.speechMode ?? undefined,
       parentId: rootId,
       variantLabel: label,
       storyBrief: source.storyBrief,
@@ -171,6 +242,16 @@ export class StoryboardStore {
       scriptModel: source.scriptModel,
       script: structuredClone(source.script),
     });
+  }
+
+  /** Storyboards whose flow was never chosen. */
+  listUnsorted(): SavedStoryboard[] {
+    return this.db.query<Row, []>("SELECT * FROM storyboards WHERE flow_set = 0").all().map(toRecord);
+  }
+
+  /** Records an inferred flow without bumping updated_at (the user did not edit the storyboard). */
+  setFlow(id: string, flow: FlowId) {
+    this.db.query("UPDATE storyboards SET flow = ?, flow_set = 1 WHERE id = ?").run(normalizeFlow(flow), id);
   }
 
   remove(id: string): boolean {

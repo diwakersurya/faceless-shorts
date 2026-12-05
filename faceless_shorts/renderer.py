@@ -49,7 +49,7 @@ from faceless_shorts.config import (
 from faceless_shorts import my_models, stickman
 from faceless_shorts.my_models import Model
 from faceless_shorts.script_generator import VideoScript
-from faceless_shorts.tts_engine import GeminiTTS, TTSEngine, WordTimestamp, load_custom_voiceover
+from faceless_shorts.tts_engine import GeminiTTS, MacOSTTS, TTSEngine, WordTimestamp, load_custom_voiceover
 from faceless_shorts.visuals import VisualManager
 from faceless_shorts.subtitles import SubtitleGenerator
 from faceless_shorts.audio import SoundEngine
@@ -421,6 +421,8 @@ class VideoRenderer:
             res = None
             if self.tts_engine == "gemini":
                 res = GeminiTTS(chosen).synthesize(scene.text, out_path, style_prompt=self.voice_style)
+            elif self.tts_engine == "macos":
+                res = MacOSTTS(chosen).synthesize(scene.text, out_path, voice=chosen, rate=self.speech_rate)
             if res is None:
                 fallback_voice = chosen if self.tts_engine != "gemini" else LANGUAGES.get(self.language, LANGUAGES[DEFAULT_LANGUAGE])["default_voice"]
                 res = self.tts.synthesize(
@@ -479,6 +481,11 @@ class VideoRenderer:
         except ValueError as e:
             print(f"    [!] Scene {scene.index}: {e} The scene is made without them.")
             return []
+
+    def _effective_scene_video_engine(self, scene) -> str:
+        """Per-scene video engine override, falling back to the renderer's default video_engine."""
+        ve = getattr(scene, "video_engine", None)
+        return (ve or self.video_engine or "none").strip()
 
     def _voice_inputs(self, script: VideoScript) -> Dict[str, object]:
         return {
@@ -583,6 +590,11 @@ class VideoRenderer:
             payload["headline"] = scene.headline or ""
             payload["speaker"] = scene.speaker or ""
             payload["speech_mode"] = self.speech_mode
+        elif scene_video_engine == "blender":
+            payload["text"] = (scene.text or "").strip()
+            payload["blender"] = getattr(scene, "blender", None) or {}
+            payload["speaker"] = scene.speaker or ""
+            payload["assets_3d"] = [getattr(m, "asset_3d_path", "") for m in models]
         return payload
 
     def _scene_visual_fingerprint(
@@ -827,6 +839,11 @@ class VideoRenderer:
                         )
                     else:
                         action, reason = "regenerate", "No existing clip in this project yet"
+                elif scene_ve == "blender":
+                    if has_clip and dur_ok and voice_plan["action"] == "reuse":
+                        action, reason = "reuse", "Existing Blender 3D clip matches current scene ($0)"
+                    else:
+                        action, reason = "regenerate", "Will re-render Blender 3D clip locally with EEVEE ($0)"
                 else:  # stickman
                     if has_clip and dur_ok and voice_plan["action"] == "reuse":
                         action, reason = "reuse", "Existing stickman clip matches current scene"
@@ -1036,6 +1053,13 @@ class VideoRenderer:
                     # self.voice names a Gemini voice here, so Edge-TTS takes the usual voice of the language.
                     edge_voice = LANGUAGES.get(self.language, LANGUAGES[DEFAULT_LANGUAGE])["default_voice"]
                     print(f"    [!] Gemini did not make the voice-over; Edge-TTS ({edge_voice}) speaks it instead.")
+            elif self.tts_engine == "macos":
+                audio_res = MacOSTTS(self.voice).synthesize(
+                    text=full_text,
+                    output_path=master_voice_path,
+                    voice=self.voice,
+                    rate=self.speech_rate,
+                )
             if audio_res is None:
                 audio_res = self.tts.synthesize(
                     text=full_text,
@@ -1243,6 +1267,7 @@ class VideoRenderer:
                     scene.text, clip_path, clip_duration(i), self.fps, self.width, self.height,
                     storyboard=scene.stick, index=i, models=scene_models[i],
                     speaking=speaking_role, speech_words=scene_words,
+                    speaker_name=scene.speaker,
                 ):
                     ai_video_clips[i] = clip_path
                 else:
@@ -1304,6 +1329,53 @@ class VideoRenderer:
                 ai_video_clips[i] = clip_path
             else:
                 print(f"    [!] Scene {scene_num}: video clip unavailable, using image + Ken Burns instead.")
+
+        # Export reusable animatic manifest when prototyping with stickman (consumable by Blender / AI video upgrades).
+        if self.video_engine == "stickman" or any(self._effective_scene_video_engine(s) == "stickman" for s in script.scenes):
+            try:
+                manifest_scenes = []
+                used_props: List[str] = []
+                for idx, sc in enumerate(script.scenes):
+                    sc_start, sc_end, sc_dur = scene_timings[idx]
+                    plan = stickman.storyboard_for(sc.text, idx, sc.stick)
+                    for o in (plan.get("objects") or []):
+                        if o not in used_props:
+                            used_props.append(o)
+                    for ac in (plan.get("actors") or []):
+                        for item in ([ac.get("prop")] + list(ac.get("accessories") or [])):
+                            if item and item not in used_props:
+                                used_props.append(item)
+                    manifest_scenes.append({
+                        "index": idx + 1,
+                        "start_sec": round(sc_start, 3),
+                        "end_sec": round(sc_end, 3),
+                        "duration": round(sc_dur, 3),
+                        "speaker": sc.speaker or "Narrator",
+                        "text": sc.text,
+                        "visual_prompt": sc.visual_prompt,
+                        "stick": plan,
+                        "clip_path": ai_video_clips.get(idx),
+                        "words": [
+                            {"word": w.word, "start_sec": round(max(0.0, w.start_sec - sc_start), 3), "end_sec": round(max(0.0, w.end_sec - sc_start), 3)}
+                            for w in all_words if w.end_sec > sc_start and w.start_sec < sc_end
+                        ],
+                    })
+                manifest = {
+                    "version": 1,
+                    "title": script.title,
+                    "speech_mode": self.speech_mode,
+                    "fps": self.fps,
+                    "width": self.width,
+                    "height": self.height,
+                    "cast": script.cast,
+                    "props": used_props,
+                    "scenes": manifest_scenes,
+                }
+                manifest_path = os.path.join(self.work_dir, "animatic_manifest.json")
+                with open(manifest_path, "w", encoding="utf-8") as mf:
+                    json.dump(manifest, mf, indent=2)
+            except Exception as exc:
+                print(f"    [!] Could not write animatic_manifest.json: {exc}")
 
         # ---------------------------------------------------- resolve raw images
         raw_image_paths: List[str] = []
@@ -1385,6 +1457,45 @@ class VideoRenderer:
                 "video_engine": effective_engines[i],
             }
         self._save_visual_manifest(next_manifest)
+
+        # Export Remotion-composable props JSON for Path 1 Faceless Reels (Narration + Images + Ken Burns + Captions).
+        try:
+            remotion_scenes = []
+            for idx, sc in enumerate(script.scenes):
+                sc_start, sc_end, sc_dur = scene_timings[idx]
+                remotion_scenes.append({
+                    "index": idx + 1,
+                    "startSec": round(sc_start, 3),
+                    "endSec": round(sc_end, 3),
+                    "durationSec": round(sc_dur, 3),
+                    "imagePath": raw_image_paths[idx] if idx < len(raw_image_paths) else "",
+                    "clipPath": scene_video_clips[idx] if idx < len(scene_video_clips) else "",
+                    "motion": sc.motion or motion_rotation[idx % len(motion_rotation)],
+                    "text": sc.text,
+                    "speaker": sc.speaker or "Narrator",
+                    "words": [
+                        {
+                            "word": w.word,
+                            "startSec": round(max(0.0, w.start_sec - sc_start), 3),
+                            "endSec": round(max(0.0, w.end_sec - sc_start), 3),
+                        }
+                        for w in all_words if w.end_sec > sc_start and w.start_sec < sc_end
+                    ],
+                })
+            remotion_payload = {
+                "title": script.title,
+                "fps": self.fps,
+                "width": self.width,
+                "height": self.height,
+                "durationInFrames": max(1, int(round(total_duration * self.fps))),
+                "audioPath": master_voice_path if os.path.exists(master_voice_path) else "",
+                "subtitleStyle": self.subtitle_style,
+                "scenes": remotion_scenes,
+            }
+            with open(os.path.join(self.work_dir, "remotion_composition.json"), "w", encoding="utf-8") as rf:
+                json.dump(remotion_payload, rf, indent=2)
+        except Exception as exc:
+            print(f"    [!] Could not write remotion_composition.json: {exc}")
 
         if stop_after == "visuals":
             print(f"\n✨ Visuals stage complete ({len(scene_video_clips)} scenes) in {time.time() - start_time:.1f}s!")

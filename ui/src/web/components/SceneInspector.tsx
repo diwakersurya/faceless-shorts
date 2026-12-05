@@ -12,6 +12,7 @@ import { VStack } from "@astryxdesign/core/VStack";
 import { RefreshCw } from "lucide-react";
 import type { SceneDraft } from "../../shared/schema";
 import type { MyModel, Options } from "../api";
+import { type FlowControls, getFlowConfig } from "../flowConfig";
 import { useUploadFile } from "../queries";
 import { toast } from "../toast";
 
@@ -23,6 +24,7 @@ type Props = {
   hasGeneratedVisual: boolean;
   busy: boolean;
   showVisualControls?: boolean;
+  flowControls?: FlowControls;
   knownModels?: MyModel[];
   reelFeaturing?: string[];
   onChange: (patch: Partial<SceneDraft>) => void;
@@ -38,6 +40,7 @@ export function SceneInspector({
   hasGeneratedVisual,
   busy,
   showVisualControls = false,
+  flowControls,
   knownModels = [],
   reelFeaturing = [],
   onChange,
@@ -45,7 +48,8 @@ export function SceneInspector({
 }: Props) {
   const upload = useUploadFile();
   const effectiveVe = scene.video_engine || defaultVideoEngine;
-  const isStickman = effectiveVe === "stickman";
+  const controls = flowControls ?? getFlowConfig(effectiveVe).controls;
+  const isStickman = controls.showStickSceneControls && effectiveVe === "stickman";
 
   const uploadMedia = async (picked: File | File[] | null) => {
     const file = Array.isArray(picked) ? picked[0] : picked;
@@ -76,22 +80,26 @@ export function SceneInspector({
         )}
       </HStack>
 
-      <Grid columns={2} gap={3}>
-        <TextInput
-          label="Character"
-          value={scene.speaker || "Narrator"}
-          onChange={(speaker) => onChange({ speaker: speaker || "Narrator" })}
-          placeholder="e.g. Narrator, Kid, Mom"
-        />
-        <Selector
-          label="Camera movement"
-          options={options.motions}
-          value={scene.motion || "punch_zoom_in"}
-          onChange={(motion) => motion && onChange({ motion })}
-          isDisabled={effectiveVe !== "none"}
-          description={effectiveVe !== "none" ? "Still-image Ken Burns only (video clips use their own motion)" : undefined}
-        />
-      </Grid>
+      {(controls.showSpeakerField || controls.showCameraMotion) && (
+        <Grid columns={controls.showSpeakerField && controls.showCameraMotion ? 2 : 1} gap={3}>
+          {controls.showSpeakerField && (
+            <TextInput
+              label="Character"
+              value={scene.speaker || "Narrator"}
+              onChange={(speaker) => onChange({ speaker: speaker || "Narrator" })}
+              placeholder="e.g. Narrator, Kid, Mom"
+            />
+          )}
+          {controls.showCameraMotion && (
+            <Selector
+              label="Camera movement"
+              options={options.motions}
+              value={scene.motion || "punch_zoom_in"}
+              onChange={(motion) => motion && onChange({ motion })}
+            />
+          )}
+        </Grid>
+      )}
 
       <TextArea
         label="Dialogue"
@@ -109,7 +117,7 @@ export function SceneInspector({
         rows={2}
       />
 
-      {knownModels.length > 0 && (
+      {controls.showSceneModelsOverride && knownModels.length > 0 && (
         <MultiSelector
           label="Models in this scene (optional override)"
           isOptional
@@ -171,6 +179,38 @@ export function SceneInspector({
             value={scene.stick?.headline || ""}
             onChange={(headline) => onChange({ stick: { ...(scene.stick ?? {}), headline: headline || undefined } })}
             placeholder="Short headline"
+          />
+          <Selector
+            label="Background scene"
+            options={[
+              { value: "none", label: "Clean Paper" },
+              { value: "office", label: "Office / Desk" },
+              { value: "home", label: "Cozy Home" },
+              { value: "cafe", label: "Cafe / Chai Shop" },
+              { value: "park", label: "Park / Outdoors" },
+              { value: "street", label: "City Street" },
+              { value: "school", label: "Classroom / Chalkboard" },
+              { value: "stage", label: "Stage / Spotlight" },
+              { value: "gym", label: "Gym / Workout" },
+              { value: "hospital", label: "Clinic / Hospital" },
+              { value: "kitchen", label: "Kitchen" },
+              { value: "night", label: "Night Sky" },
+              { value: "beach", label: "Beach / Ocean" },
+              { value: "mountains", label: "Mountains" },
+              { value: "space", label: "Outer Space" },
+              { value: "shop", label: "Storefront / Market" },
+            ]}
+            value={scene.stick?.background || "none"}
+            onChange={(bg) => onChange({ stick: { ...(scene.stick ?? {}), background: bg || "none" } })}
+          />
+          <TextInput
+            label="Scene objects / props (comma-separated)"
+            value={(scene.stick?.objects ?? scene.stick?.props ?? []).join(", ")}
+            onChange={(raw) => {
+              const list = raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+              onChange({ stick: { ...(scene.stick ?? {}), objects: list.length ? list : undefined } });
+            }}
+            placeholder="e.g. cup, laptop, scooter, clock"
           />
         </Grid>
       )}

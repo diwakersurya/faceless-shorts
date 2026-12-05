@@ -4,7 +4,7 @@
 //   /exports, /exports/:video
 import { modelId as modelIdSchema, storyboardId as storyboardIdSchema, videoName } from "../shared/schema";
 
-export type AppView = "studio" | "models" | "exports";
+export type AppView = "studio" | "storyboards" | "models" | "exports";
 export type StudioStep = "story" | "storyboard" | "voices" | "videos" | "export";
 
 const STUDIO_STEPS = new Set<StudioStep>(["story", "storyboard", "voices", "videos", "export"]);
@@ -32,9 +32,14 @@ export function parseVideoParam(raw: string | undefined): string | null {
 }
 
 export function viewFromPathname(pathname: string): AppView {
+  if (pathname.startsWith("/projects") || pathname.startsWith("/storyboards")) return "storyboards";
   if (pathname.startsWith("/models")) return "models";
   if (pathname.startsWith("/exports") || pathname.startsWith("/library")) return "exports";
   return "studio";
+}
+
+export function storyboardsPath(): string {
+  return "/projects";
 }
 
 export function studioPath(step: StudioStep = "story", storyboardId?: string | null): string {

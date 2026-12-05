@@ -9,11 +9,14 @@ import asyncio
 import difflib
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import wave
 from dataclasses import dataclass
 from typing import List, Dict, Tuple, Optional
 import edge_tts
-from faceless_shorts.config import VOICES, DEFAULT_VOICE, GEMINI_VOICES, DEFAULT_GEMINI_VOICE
+from faceless_shorts.config import VOICES, DEFAULT_VOICE, GEMINI_VOICES, DEFAULT_GEMINI_VOICE, MACOS_VOICES, DEFAULT_MACOS_VOICE
 
 @dataclass
 class WordTimestamp:
@@ -42,11 +45,77 @@ class TTSEngine:
         self.default_voice = self._resolve_voice(default_voice)
 
     def _resolve_voice(self, voice_name_or_id: str) -> str:
-        """Resolve short name (e.g. 'christopher') to full Edge-TTS voice ID."""
-        if voice_name_or_id in VOICES:
-            return VOICES[voice_name_or_id]["id"]
-        # If it's already a full ID or unknown string, pass through
-        return voice_name_or_id
+        """Resolve short name (e.g. 'christopher') to full Edge-TTS voice ID.
+        Falls back to DEFAULT_VOICE if an invalid/non-Edge voice (e.g. Gemini voice 'Kore') is passed."""
+        raw = (voice_name_or_id or "").strip()
+        if raw in VOICES:
+            return VOICES[raw]["id"]
+        if raw.lower() in VOICES:
+            return VOICES[raw.lower()]["id"]
+        # Valid Microsoft Edge Neural voice IDs look like 'en-US-ChristopherNeural' or 'en-US-AvaMultilingualNeural'
+        if re.match(r"^[a-z]{2,3}-[A-Z]{2}-[A-Za-z0-9]+Neural$", raw):
+            return raw
+        return VOICES.get(DEFAULT_VOICE, {}).get("id", DEFAULT_VOICE)
+
+    @staticmethod
+    def _normalize_rate(rate: str) -> str:
+        r = (rate or "").strip()
+        if not r:
+            return "+0%"
+        if re.match(r"^[+-]\d+%$", r):
+            return r
+        if re.match(r"^\d+%$", r):
+            return f"+{r}"
+        return "+0%"
+
+    @staticmethod
+    def _clean_text(text: str, voice: str) -> str:
+        # Strip markdown, control characters, and emojis that make Edge-TTS return NoAudioReceived
+        cleaned = re.sub(r"[\*\_#\[\]\(\)`~]", "", text or "")
+        cleaned = re.sub(r"[\x00-\x1f\x7f]", " ", cleaned)
+        # Strip pictographs / emoji blocks while keeping all Latin, Indic, CJK, Arabic, Cyrillic letters & punctuation
+        cleaned = re.sub(r"[\U00010000-\U0010ffff]", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        # For Hindi / Indic languages: normalize '।' and '?' to ',' so Edge-TTS flows smoothly
+        if "hi-" in voice or any("\u0900" <= c <= "\u097F" for c in cleaned):
+            cleaned = re.sub(r"[।\?]+", ", ", cleaned)
+            cleaned = re.sub(r",\s*,+", ", ", cleaned)
+        return cleaned.strip()
+
+    async def _stream_edge(
+        self,
+        cleaned_text: str,
+        voice: str,
+        rate: str,
+        volume: str,
+        pitch: str,
+    ) -> Tuple[bytearray, List[WordTimestamp]]:
+        communicate = edge_tts.Communicate(
+            text=cleaned_text,
+            voice=voice,
+            rate=rate,
+            volume=volume,
+            pitch=pitch,
+            boundary="WordBoundary",
+        )
+        words: List[WordTimestamp] = []
+        raw_audio = bytearray()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                raw_audio.extend(chunk["data"])
+            elif chunk["type"] == "WordBoundary":
+                start_sec = chunk["offset"] / 10_000_000.0
+                duration_sec = chunk["duration"] / 10_000_000.0
+                end_sec = start_sec + duration_sec
+                word_text = chunk["text"].strip()
+                if word_text:
+                    words.append(WordTimestamp(
+                        word=word_text,
+                        start_sec=start_sec,
+                        end_sec=end_sec,
+                        duration_sec=duration_sec,
+                    ))
+        return raw_audio, words
 
     async def _synthesize_async(
         self,
@@ -57,48 +126,48 @@ class TTSEngine:
         volume: str = "+0%",
         pitch: str = "+0Hz"
     ) -> AudioResult:
-        """Asynchronously synthesize speech and extract word boundaries."""
+        """Asynchronously synthesize speech and extract word boundaries, with validation, retry, and fallback."""
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        
-        # Strip markdown or special characters that confuse TTS
-        cleaned_text = re.sub(r"[\*\_#\[\]\(\)]", "", text).strip()
-        
-        # For Hindi / Indic languages: normalize '।' and '?' to ',' so Edge-TTS neural voices
-        # flow smoothly and continuously like a real human without inserting 1.2s dead stops
-        if "hi-" in voice or any("\u0900" <= c <= "\u097F" for c in cleaned_text):
-            cleaned_text = re.sub(r"[।\?]+", ", ", cleaned_text)
-            cleaned_text = re.sub(r",\s*,+", ", ", cleaned_text)
-        
-        communicate = edge_tts.Communicate(
-            text=cleaned_text,
-            voice=voice,
-            rate=rate,
-            volume=volume,
-            pitch=pitch,
-            boundary="WordBoundary"
+        resolved_voice = self._resolve_voice(voice)
+        norm_rate = self._normalize_rate(rate)
+        cleaned_text = self._clean_text(text, resolved_voice)
+
+        # Guard against empty or punctuation-only lines that cause Edge-TTS NoAudioReceived
+        if not re.search(r"\w", cleaned_text, flags=re.UNICODE):
+            cleaned_text = "hmm"
+
+        default_edge = VOICES.get(DEFAULT_VOICE, {}).get("id", DEFAULT_VOICE)
+        fallback_voice = (
+            VOICES.get("madhur", {}).get("id", default_edge)
+            if any("\u0900" <= c <= "\u097F" for c in cleaned_text)
+            else default_edge
         )
+        attempts = [
+            (resolved_voice, norm_rate),
+            (resolved_voice, "+0%"),
+        ]
+        if fallback_voice != resolved_voice:
+            attempts.append((fallback_voice, "+0%"))
 
-        words: List[WordTimestamp] = []
         raw_audio = bytearray()
-
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                raw_audio.extend(chunk["data"])
-            elif chunk["type"] == "WordBoundary":
-                # offset and duration in 100-nanosecond units (ticks)
-                # 1 tick = 0.0000001 seconds = 0.1 microseconds
-                start_sec = chunk["offset"] / 10_000_000.0
-                duration_sec = chunk["duration"] / 10_000_000.0
-                end_sec = start_sec + duration_sec
-                word_text = chunk["text"].strip()
-                
-                if word_text:
-                    words.append(WordTimestamp(
-                        word=word_text,
-                        start_sec=start_sec,
-                        end_sec=end_sec,
-                        duration_sec=duration_sec
-                    ))
+        words: List[WordTimestamp] = []
+        last_err: Optional[Exception] = None
+        for idx, (try_voice, try_rate) in enumerate(attempts):
+            try:
+                raw_audio, words = await self._stream_edge(cleaned_text, try_voice, try_rate, volume, pitch)
+                if raw_audio:
+                    break
+            except Exception as exc:
+                last_err = exc
+                if idx < len(attempts) - 1:
+                    await asyncio.sleep(0.4)
+        else:
+            if not raw_audio and last_err is not None:
+                # Automatic offline fallback to macOS `say` if Edge-TTS fails and we're on macOS
+                if MacOSTTS.available():
+                    print(f"    [!] Edge-TTS unavailable ({last_err}); falling back to offline macOS TTS...", flush=True)
+                    return MacOSTTS().synthesize(text=text, output_path=output_path, voice=voice, rate=rate)
+                raise last_err
 
         with open(output_path, "wb") as f:
             f.write(raw_audio)
@@ -308,3 +377,90 @@ def load_custom_voiceover(audio_path: str, full_text: str, language: str = "en")
     else:
         words = spread_words(full_text, 0.0, duration)
     return AudioResult(audio_path=audio_path, duration_sec=duration, words=words, text=full_text)
+
+
+# ------------------------------------------------------------------ macOS Built-in Offline TTS (`say`)
+class MacOSTTS:
+    """100% free, zero-credit offline TTS using macOS built-in `say` voices (English & Hindi)."""
+
+    def __init__(self, default_voice: str = DEFAULT_MACOS_VOICE):
+        self.default_voice = default_voice or DEFAULT_MACOS_VOICE
+
+    @staticmethod
+    def available() -> bool:
+        return bool(shutil.which("say"))
+
+    def _resolve_voice(self, voice_name: Optional[str], text: str) -> str:
+        # Hindi Devanagari text automatically uses Lekha if no explicit Hindi voice was given
+        is_hindi = any("\u0900" <= c <= "\u097F" for c in (text or ""))
+        raw = (voice_name or "").strip()
+        if raw in MACOS_VOICES:
+            return raw
+        for k in MACOS_VOICES:
+            if k.lower() == raw.lower():
+                return k
+        if is_hindi or "hi-" in raw.lower() or raw.lower() in ("madhur", "swara", "lekha"):
+            return "Lekha"
+        # Sensible gender/age mapping when falling back from Edge-TTS voice names
+        edge_info = VOICES.get(raw.lower())
+        if edge_info:
+            if edge_info.get("age") == "child":
+                return "Junior"
+            return "Daniel" if edge_info.get("gender") == "male" else "Samantha"
+        return self.default_voice if self.default_voice in MACOS_VOICES else DEFAULT_MACOS_VOICE
+
+    @staticmethod
+    def _rate_to_wpm(rate: str) -> int:
+        base = 180
+        m = re.match(r"^([+-]?\d+)%$", (rate or "").strip())
+        if m:
+            pct = max(-40, min(60, int(m.group(1))))
+            return max(100, min(280, int(base * (1.0 + pct / 100.0))))
+        return base
+
+    def synthesize(
+        self,
+        text: str,
+        output_path: str,
+        voice: Optional[str] = None,
+        rate: str = "+0%",
+    ) -> AudioResult:
+        if not self.available():
+            raise RuntimeError("macOS `say` command is not available on this machine.")
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        chosen = self._resolve_voice(voice or self.default_voice, text)
+        cleaned = TTSEngine._clean_text(text, chosen)
+        if not re.search(r"\w", cleaned, flags=re.UNICODE):
+            cleaned = "hmm"
+        wpm = self._rate_to_wpm(rate)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = os.path.join(tmp, "speech.wav")
+            say_base = ["say", "-r", str(wpm), "--file-format=WAVE", "--data-format=LEI16@22050", "-o", wav_path]
+            res = subprocess.run(
+                ["say", "-v", chosen, "-r", str(wpm), "--file-format=WAVE", "--data-format=LEI16@22050", "-o", wav_path, cleaned],
+                capture_output=True, text=True, timeout=60,
+            )
+            if res.returncode != 0 or not os.path.exists(wav_path):
+                # Fallback to system default voice if chosen voice isn't installed
+                res2 = subprocess.run(
+                    [*say_base, cleaned],
+                    capture_output=True, text=True, timeout=60,
+                )
+                if res2.returncode != 0 or not os.path.exists(wav_path):
+                    raise RuntimeError(f"macOS say failed: {res2.stderr or res.stderr}")
+
+            ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+            ext = os.path.splitext(output_path)[1].lower()
+            cmd = [ffmpeg_bin, "-y", "-i", wav_path]
+            if ext == ".wav":
+                cmd += ["-ar", "24000", "-ac", "1", output_path]
+            else:
+                cmd += ["-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", output_path]
+            conv = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if conv.returncode != 0 or not os.path.exists(output_path):
+                raise RuntimeError(f"Could not encode macOS TTS audio: {conv.stderr}")
+
+        duration = probe_audio_duration(output_path)
+        words = spread_words(cleaned, 0.0, duration)
+        return AudioResult(audio_path=output_path, duration_sec=duration, words=words, text=cleaned)

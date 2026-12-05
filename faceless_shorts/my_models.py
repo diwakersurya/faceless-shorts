@@ -16,9 +16,9 @@ import re
 import shutil
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 
@@ -49,6 +49,76 @@ def library_dir() -> str:
     )
 
 
+def mocap_dir() -> str:
+    """Shared Mixamo motion-capture animation library (.fbx/.glb) reused across ALL rigged character models."""
+    return os.environ.get("FACELESS_MOCAP_DIR") or os.path.join(
+        os.path.expanduser("~"), ".config", "faceless-shorts", "mocap"
+    )
+
+
+def resolve_mocap_path(model: Optional["Model"], pose_id: str) -> Tuple[str, str]:
+    """Find a Mixamo mocap clip for *pose_id*: checks per-model poses/ first, then shared mocap_dir().
+
+    Returns (filepath, scope) where scope is 'model', 'shared', or ''.
+    """
+    if not pose_id:
+        return "", ""
+    if model is not None:
+        for ext in (".fbx", ".glb", ".gltf"):
+            p = os.path.join(model.poses_dir, f"{pose_id}{ext}")
+            if os.path.exists(p):
+                return p, "model"
+    shared_root = mocap_dir()
+    for ext in (".fbx", ".glb", ".gltf"):
+        p = os.path.join(shared_root, f"{pose_id}{ext}")
+        if os.path.exists(p):
+            return p, "shared"
+    return "", ""
+
+
+_KIND_TO_STICK_CHAR = {"man": "default", "woman": "lady", "boy": "kid", "girl": "girl"}
+
+
+def default_stick_for_kind(kind: str, model_id: str = "") -> Dict:
+    return {
+        "character": _KIND_TO_STICK_CHAR.get(kind, "default"),
+        "accent_color": "#E23E34",
+        "scale": 1.0,
+        "accessories": [],
+        "use_face_photo": False,
+        "svg_prop": model_id if kind == "object" else "",
+    }
+
+
+def normalize_stick(raw: Optional[Dict], kind: str, model_id: str = "") -> Dict:
+    base = default_stick_for_kind(kind, model_id)
+    if not isinstance(raw, dict):
+        return base
+    from faceless_shorts import sketch_assets, stickman
+    ch = str(raw.get("character") or base["character"]).strip().lower()
+    if ch not in stickman.CHARACTERS and not sketch_assets.get_custom_character(ch):
+        ch = base["character"]
+    accent = str(raw.get("accent_color") or raw.get("accentColor") or base["accent_color"]).strip()
+    if not re.match(r"^#[0-9a-fA-F]{3,6}$", accent):
+        accent = base["accent_color"]
+    try:
+        scale = max(0.7, min(1.25, float(raw.get("scale", base["scale"]))))
+    except (TypeError, ValueError):
+        scale = 1.0
+    raw_acc = raw.get("accessories")
+    accs = [str(a).strip().lower() for a in raw_acc if str(a).strip()][:6] if isinstance(raw_acc, list) else []
+    use_face = bool(raw.get("use_face_photo") if "use_face_photo" in raw else raw.get("useFacePhoto", False))
+    svg_prop = str(raw.get("svg_prop") if "svg_prop" in raw else raw.get("svgProp", base["svg_prop"]) or "").strip().lower()[:40]
+    return {
+        "character": ch,
+        "accent_color": accent,
+        "scale": scale,
+        "accessories": accs,
+        "use_face_photo": use_face,
+        "svg_prop": svg_prop,
+    }
+
+
 @dataclass
 class Model:
     id: str
@@ -61,10 +131,12 @@ class Model:
     default_voice: str = ""
     source: str = "upload"
     updated: float = 0.0
+    stick: Dict = field(default_factory=dict)
 
     def __post_init__(self):
         if not self.updated:
             self.updated = self.created
+        self.stick = normalize_stick(self.stick, self.kind, self.id)
 
     @property
     def folder(self) -> str:
@@ -73,6 +145,64 @@ class Model:
     @property
     def photo(self) -> str:
         return os.path.join(self.folder, "photo.jpg")
+
+    @property
+    def photo_path(self) -> str:
+        return self.photo
+
+    @property
+    def apose(self) -> str:
+        return os.path.join(self.folder, "apose.jpg")
+
+    @property
+    def apose_sheet(self) -> str:
+        return os.path.join(self.folder, "apose_sheet.jpg")
+
+    @property
+    def has_apose(self) -> bool:
+        return os.path.exists(self.apose)
+
+    @property
+    def has_apose_sheet(self) -> bool:
+        return os.path.exists(self.apose_sheet)
+
+    def apose_view_path(self, view: str) -> str:
+        v = (view or "front").strip().lower()
+        if v == "front":
+            return self.apose
+        if v not in ("left", "back", "right"):
+            raise ValueError(f"Unknown A-pose view '{view}'. Use front, left, back, or right.")
+        return os.path.join(self.folder, f"apose_{v}.jpg")
+
+    def apose_views_paths(self) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        for v in ("front", "left", "back", "right"):
+            p = self.apose_view_path(v)
+            if os.path.exists(p):
+                out[v] = p
+        return out
+
+    def apose_views_status(self) -> Dict[str, bool]:
+        return {v: os.path.exists(self.apose_view_path(v)) for v in ("front", "left", "back", "right")}
+
+    @property
+    def poses_dir(self) -> str:
+        return os.path.join(self.folder, "poses")
+
+    def pose_image_path(self, pose_id: str) -> str:
+        return os.path.join(self.poses_dir, f"{pose_id}.png")
+
+    def pose_preview_path(self, pose_id: str, mode: str = "2d") -> str:
+        safe_mode = "3d" if mode == "3d" else "2d"
+        return os.path.join(self.poses_dir, f"{pose_id}_preview_{safe_mode}.mp4")
+
+    @property
+    def asset_3d_path(self) -> str:
+        for ext in (".glb", ".gltf", ".fbx", ".blend"):
+            candidate = os.path.join(self.folder, f"asset{ext}")
+            if os.path.exists(candidate):
+                return candidate
+        return ""
 
     @property
     def is_person(self) -> bool:
@@ -92,6 +222,7 @@ class Model:
             return ""
 
     def to_json(self) -> Dict:
+        asset_3d = self.asset_3d_path
         return {
             "id": self.id,
             "name": self.name,
@@ -101,6 +232,12 @@ class Model:
             "personality": self.personality,
             "defaultVoice": self.default_voice,
             "source": self.source,
+            "hasApose": self.has_apose,
+            "hasAposeSheet": self.has_apose_sheet,
+            "aposeViews": self.apose_views_status(),
+            "has3dAsset": bool(asset_3d),
+            "asset3dFile": os.path.basename(asset_3d) if asset_3d else "",
+            "stick": self.stick,
             "created": self.created,
             "updated": self.updated,
         }
@@ -122,6 +259,7 @@ def _read(folder: str) -> Optional[Model]:
             source=str(data.get("source") or "upload"),
             created=created,
             updated=float(data.get("updated") or created),
+            stick=data.get("stick") if isinstance(data.get("stick"), dict) else {},
         )
         return model if os.path.exists(model.photo) else None
     except (OSError, ValueError, KeyError, TypeError):
@@ -137,6 +275,7 @@ def _write(model: Model) -> None:
         "personality": model.personality,
         "default_voice": model.default_voice,
         "source": model.source,
+        "stick": model.stick,
         "created": model.created,
         "updated": model.updated,
     }
@@ -271,10 +410,10 @@ def _generate_portrait_file(
     ref_photo: Optional[str] = None,
     edit_instruction: str = "",
 ) -> str:
-    from faceless_shorts.integrations import GeminiClient
+    from faceless_shorts import agy_cli
 
-    if not GeminiClient.available():
-        raise ValueError("Add a Gemini API key in Preferences to generate or refine models with AI.")
+    if not agy_cli.available():
+        raise ValueError("Local `agy` CLI was not found. Install Antigravity CLI (`agy`) to generate or refine models.")
     prompt = build_portrait_prompt(
         kind=kind,
         description=description,
@@ -283,9 +422,9 @@ def _generate_portrait_file(
         has_ref=bool(ref_photo),
     )
     refs = [ref_photo] if ref_photo else []
-    generated = GeminiClient().generate_image(prompt, output_path, portrait=True, refs=refs)
+    generated = agy_cli.generate_image(prompt, output_path, portrait=True, refs=refs)
     if not generated or not os.path.exists(generated):
-        raise ValueError("AI could not generate the model image right now. Check your Gemini API key and billing, then try again.")
+        raise ValueError("agy CLI could not generate the model image right now. Try again shortly.")
     return generated
 
 
@@ -378,6 +517,93 @@ def generate(
     return model
 
 
+def render_stick_thumbnail(model: Model, out_path: str, size: int = 512) -> None:
+    """Render a crisp square avatar of a model's Stickman, Creature rig, or SVG-prop representation onto paper background."""
+    from faceless_shorts import sketch_assets, stickman
+
+    char_key = (model.stick or {}).get("character") or ""
+    custom_arch = sketch_assets.get_custom_character(char_key) if char_key else sketch_assets.get_custom_character(model.id)
+    has_rig = model.is_person or (char_key in stickman.CHARACTERS) or (custom_arch is not None)
+
+    if has_rig:
+        resolved_char = char_key or (custom_arch["id"] if custom_arch else "default")
+        is_creature = bool(custom_arch and custom_arch.get("rig") in ("quadruped", "winged", "prop_actor"))
+        plan = {
+            "action": "walk" if is_creature else "wave",
+            "other": None,
+            "character": resolved_char,
+            "other_character": None,
+            "bubble": None,
+            "other_bubble": None,
+            "headline": None,
+            "actors": [{
+                "name": model.name,
+                "model": model.id,
+                "action": "walk" if is_creature else "wave",
+                "character": resolved_char,
+                "accessories": list((model.stick or {}).get("accessories") or []),
+                "accent_color": (model.stick or {}).get("accent_color") or (custom_arch.get("accent_color") if custom_arch else "#E23E34"),
+            }],
+        }
+        frame = stickman.draw_frame(1.0, plan, 2.0)
+        w_f, h_f = frame.size
+        crop_size = int(min(w_f, h_f * (0.44 if is_creature else 0.52)))
+        cx = w_f // 2
+        cy = int(h_f * (0.58 if is_creature else 0.50))
+        box = (max(0, cx - crop_size // 2), max(0, cy - crop_size // 2),
+               min(w_f, cx + crop_size // 2), min(h_f, cy + crop_size // 2))
+        thumb = frame.crop(box).resize((size, size), Image.LANCZOS)
+    else:
+        thumb = Image.new("RGB", (size, size), stickman.PAPER)
+        d = ImageDraw.Draw(thumb)
+        slug = (model.stick or {}).get("svg_prop") or model.id
+        accent = sketch_assets.hex_to_rgb((model.stick or {}).get("accent_color", "#E23E34"), stickman.ACCENT)
+        drawn = sketch_assets.draw_svg_prop(d, slug, size / 2, size / 2, size * 0.72, ink=stickman.INK, accent=accent, paper=stickman.PAPER)
+        if not drawn:
+            d.rounded_rectangle([size * 0.16, size * 0.16, size * 0.84, size * 0.84], radius=24, outline=stickman.INK, width=8)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    thumb.save(out_path, quality=92)
+
+
+def add_stickman(
+    name: str,
+    kind: str,
+    description: str = "",
+    personality: str = "",
+    default_voice: str = "",
+    stick: Optional[Dict] = None,
+) -> Model:
+    """Create a stickman-exclusive model (character or SVG object) directly in the unified library at $0."""
+    name = _clean_name(name)
+    description = _clean_text(description)
+    personality = _clean_text(personality)
+    default_voice = _clean_text(default_voice)
+    _check(name, kind, description, "", personality, default_voice)
+    now = time.time()
+    mid = _next_id(name)
+    model = Model(
+        id=mid,
+        name=name,
+        kind=kind,
+        description=description,
+        style="stickman",
+        personality=personality,
+        default_voice=default_voice,
+        source="stickman",
+        created=now,
+        updated=now,
+        stick=normalize_stick(stick, kind, mid),
+    )
+    os.makedirs(model.folder, exist_ok=True)
+    try:
+        render_stick_thumbnail(model, model.photo)
+        _write(model)
+    except BaseException:
+        shutil.rmtree(model.folder, ignore_errors=True)
+        raise
+    return model
+
+
 def edit(
     name_or_id: str,
     name: Optional[str] = None,
@@ -387,8 +613,11 @@ def edit(
     personality: Optional[str] = None,
     default_voice: Optional[str] = None,
     image_path: Optional[str] = None,
+    apose_path: Optional[str] = None,
+    asset_3d_path: Optional[str] = None,
     regenerate: bool = False,
     edit_prompt: Optional[str] = None,
+    stick: Optional[Dict] = None,
 ) -> Model:
     """Change a model's metadata, replace its photo, or regenerate/refine its portrait with AI.
     Its id, and so every script that names it by id, stays."""
@@ -407,6 +636,11 @@ def edit(
         model.personality = _clean_text(personality)
     if default_voice is not None:
         model.default_voice = _clean_text(default_voice)
+    stick_changed = False
+    if stick is not None:
+        merged = {**model.stick, **stick}
+        model.stick = normalize_stick(merged, model.kind, model.id)
+        stick_changed = True
     _check(model.name, model.kind, model.description, model.style, model.personality, model.default_voice, keep=model.id)
 
     clean_edit_prompt = _clean_text(edit_prompt)
@@ -441,6 +675,36 @@ def edit(
             _load_photo(tmp_out).save(model.photo, quality=92)
         model.source = "ai"
 
+    if apose_path is not None:
+        if apose_path == "":
+            if os.path.exists(model.apose):
+                try:
+                    os.remove(model.apose)
+                except OSError:
+                    pass
+        else:
+            _load_photo(apose_path).save(model.apose, quality=94)
+
+    if asset_3d_path is not None:
+        # Remove any previous 3D asset file first
+        for ext in (".glb", ".gltf", ".fbx", ".blend"):
+            old_asset = os.path.join(model.folder, f"asset{ext}")
+            if os.path.exists(old_asset):
+                try:
+                    os.remove(old_asset)
+                except OSError:
+                    pass
+        if asset_3d_path:
+            if not os.path.exists(asset_3d_path):
+                raise ValueError(f"3D asset file not found: {asset_3d_path}")
+            ext = os.path.splitext(asset_3d_path)[1].lower()
+            if ext not in (".glb", ".gltf", ".fbx", ".blend"):
+                raise ValueError("Unsupported 3D asset format. Use .glb, .gltf, .fbx, or .blend.")
+            shutil.copyfile(asset_3d_path, os.path.join(model.folder, f"asset{ext}"))
+
+    if stick_changed and model.source == "stickman" and not image_path and not clean_edit_prompt and not regenerate:
+        render_stick_thumbnail(model, model.photo)
+
     model.updated = time.time()
     _write(model)
     _head.cache_clear()
@@ -459,35 +723,46 @@ def remove(name_or_id: str) -> Model:
 
 
 def describe(photo: str, kind: str) -> str:
-    """One line describing the model in the photo, written by Gemini (free limits). Empty without a key or an answer."""
-    from faceless_shorts.integrations import GeminiClient
+    """One line describing the model in the photo, written by local `agy` CLI. Empty if unavailable."""
+    from faceless_shorts import agy_cli
 
-    if not GeminiClient.available():
+    if not agy_cli.available():
         return ""
     what = (
         "apparent age, build, skin tone, face shape, hair (colour, length, style), facial hair, glasses, and the "
         "clothes with their colours" if kind in PEOPLE_KINDS else
         "what it is, its shape, colours, materials and any distinctive marks or details"
     )
-    text = GeminiClient().look(
-        photo,
-        f"Describe the {kind} in this photo so an image generator can draw the same {kind} again in other scenes. "
-        f"Cover {what}. Reply with one line of at most 45 words: no name, no background, no opinions, no lead-in.",
-    )
+    try:
+        text = agy_cli.describe_image(
+            photo,
+            f"Describe the {kind} in this photo so an image generator can draw the same {kind} again in other scenes. "
+            f"Cover {what}. Reply with one line of at most 45 words: no name, no background, no opinions, no lead-in.",
+        )
+    except ValueError:
+        return ""
     return " ".join((text or "").split())[:MAX_DESCRIPTION].rstrip(".")
 
 
-def script_brief(models: Sequence[Model]) -> str:
+def script_brief(models: Sequence[Model], for_stickman: bool = False) -> str:
     """Concise cast brief injected into AI script drafting/revision for consistent multipart storylines."""
     if not models:
         return ""
     lines = []
     for m in models:
         parts = [f"{m.name} (id: {m.id}, {MODEL_KINDS[m.kind]})"]
-        if m.description:
-            parts.append(f"appearance: {m.description}")
-        if m.style:
-            parts.append(f"visual style: {m.style}")
+        if for_stickman:
+            if m.is_person:
+                parts.append(f"stickman character: {m.stick.get('character', 'default')}")
+                if m.stick.get("accessories"):
+                    parts.append(f"accessories: {', '.join(m.stick['accessories'])}")
+            else:
+                parts.append(f"svg prop: {m.stick.get('svg_prop') or m.id}")
+        else:
+            if m.description:
+                parts.append(f"appearance: {m.description}")
+            if m.style:
+                parts.append(f"visual style: {m.style}")
         if m.personality:
             parts.append(f"personality: {m.personality}")
         lines.append("; ".join(parts))

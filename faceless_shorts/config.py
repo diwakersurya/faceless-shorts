@@ -1160,19 +1160,36 @@ GEMINI_TEXT_MODELS = {
     "gemini-3.5-pro": "Gemini 3.5 Pro (deeper storytelling)",
 }
 
-# Who writes the script for a custom topic. `auto` is the tool's own library and writer.
+# Who writes the script for a custom topic: exclusively local `agy` CLI.
 SCRIPT_ENGINES = {
-    "auto": "Built-in script writer (a local LLM when one is running)",
-    "gemini": _gemini_label("text"),
+    "agy": "Antigravity CLI (agy — turns even a 1-line idea into a full script & storyboard)",
 }
-DEFAULT_SCRIPT_ENGINE = "auto"
+DEFAULT_SCRIPT_ENGINE = "agy"
 
-# Who speaks the voice-over. The --voice names differ: VOICES for edge, GEMINI_VOICES for gemini.
+# Who speaks the voice-over. The --voice names differ: VOICES for edge, MACOS_VOICES for macos, GEMINI_VOICES for gemini.
 TTS_ENGINES = {
+    "macos": "macOS Built-in Voices (100% free, offline, English & Hindi — zero credits)",
     "edge": "Microsoft Edge-TTS (free, online, no key)",
     "gemini": _gemini_label("tts"),
 }
 DEFAULT_TTS_ENGINE = "edge"
+
+# Built-in macOS `say` voices (100% offline, zero credits).
+MACOS_VOICES = {
+    "Samantha": {"gender": "female", "age": "adult", "language": "en", "vibe": "Clear US English female narrator"},
+    "Daniel": {"gender": "male", "age": "adult", "language": "en", "vibe": "Crisp UK English male narrator"},
+    "Rishi": {"gender": "male", "age": "adult", "language": "en", "vibe": "Natural Indian English male"},
+    "Karen": {"gender": "female", "age": "adult", "language": "en", "vibe": "Warm Australian English female"},
+    "Moira": {"gender": "female", "age": "adult", "language": "en", "vibe": "Friendly Irish English female"},
+    "Tessa": {"gender": "female", "age": "adult", "language": "en", "vibe": "Expressive South African English female"},
+    "Fred": {"gender": "male", "age": "older", "language": "en", "vibe": "Classic deep US male"},
+    "Ralph": {"gender": "male", "age": "older", "language": "en", "vibe": "Older mature US male"},
+    "Kathy": {"gender": "female", "age": "older", "language": "en", "vibe": "Warm older US female"},
+    "Junior": {"gender": "male", "age": "child", "language": "en", "vibe": "Playful young kid voice"},
+    "Zarvox": {"gender": "male", "age": "adult", "language": "en", "vibe": "Robotic sci-fi character voice"},
+    "Lekha": {"gender": "female", "age": "adult", "language": "hi", "vibe": "Hindi native female (नमस्ते)"},
+}
+DEFAULT_MACOS_VOICE = "Samantha"
 
 # Gemini's ready-made voices and how Google describes each. They speak whatever language the text is in.
 GEMINI_VOICES = {
@@ -1220,12 +1237,13 @@ GEMINI_VOICE_TRAITS = {
     "Sulafat": {"gender": "female", "age": "adult"},
 }
 
-# Image generation engines. `procedural` is the offline fallback.
+# Image generation engines. `agy` uses local Antigravity CLI (zero API credits); `procedural` is the offline fallback.
 IMAGE_ENGINES = {
+    "agy": "Antigravity CLI (local agy, zero API credits, portrait refs)",
     "gemini": _gemini_label("image"),
     "procedural": "Offline procedural Pillow canvas (zero network)"
 }
-DEFAULT_IMAGE_ENGINE = "gemini"
+DEFAULT_IMAGE_ENGINE = "agy"
 
 # Your models (my_models.py): what each kind is called in a prompt. People get their face drawn in stick-figure scenes.
 MODEL_KINDS = {"man": "a man", "woman": "a woman", "boy": "a boy", "girl": "a girl", "object": "an object"}
@@ -1233,14 +1251,17 @@ PEOPLE_KINDS = {"man", "woman", "boy", "girl"}
 
 # Engines that look at a model's photo; every other engine gets the model's description as words.
 # Gemini video starts from the scene's image (made with the photo), stick figures wear the face.
-PHOTO_IMAGE_ENGINES = {"gemini"}
+PHOTO_IMAGE_ENGINES = {"agy", "gemini"}
 PHOTO_VIDEO_ENGINES = {"gemini", "heygen", "stickman"}
 
-# Scene video engines. `none` keeps the classic still image + Ken Burns motion.
+# Scene video engines across the 3 studio paths:
+#   Path 1 (Faceless Reel): `none` (still images + Ken Burns / Remotion composability)
+#   Path 2 (Rich AI Video): `manual` (Gemini Web/Flow), `gemini` (Veo API), `heygen`, `stock`
+#   Path 3 (Stickman Comic): `stickman`
 VIDEO_ENGINES = {
-    "none": "Still image + Ken Burns camera motion",
-    "manual": "Gemini Web / Flow subscription (manual clip upload — $0 API)",
-    "stickman": "Stick figures drawn by code (instant, free & offline, real motion)",
+    "none": "Faceless Images + Ken Burns / Remotion (low cost, fast)",
+    "manual": "Rich AI Video — Gemini Web / Flow (manual clip upload — $0 API)",
+    "stickman": "Stickman Comic (instant, free & offline, multi-actor)",
     "stock": "Stock B-roll clips (Pexels / Pixabay, free key, real motion)",
     "gemini": _gemini_label("video"),
     "heygen": "HeyGen AI Video (heygen-video-1, online, API credits)",

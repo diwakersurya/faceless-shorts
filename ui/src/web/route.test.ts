@@ -19,6 +19,8 @@ describe("react-router URL helpers", () => {
   test("resolves workspace view from pathname", () => {
     expect(viewFromPathname("/")).toBe("studio");
     expect(viewFromPathname("/studio/voices")).toBe("studio");
+    expect(viewFromPathname("/storyboards")).toBe("storyboards");
+    expect(viewFromPathname("/projects")).toBe("storyboards");
     expect(viewFromPathname("/models")).toBe("models");
     expect(viewFromPathname("/models/cheeku")).toBe("models");
     expect(viewFromPathname("/exports")).toBe("exports");

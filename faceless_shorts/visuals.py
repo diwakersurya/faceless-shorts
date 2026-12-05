@@ -66,6 +66,7 @@ class VisualManager:
     ) -> Optional[str]:
         """
         Generate a vertical AI image using the selected engine:
+          - agy: local Antigravity CLI (zero API credits, supports character portrait refs)
           - gemini: Google's online image model (paid per image)
           - procedural: offline Pillow canvas (zero network)
         Always degrades to the procedural canvas when fallback=True so rendering never fails.
@@ -74,6 +75,20 @@ class VisualManager:
         photos = [m.photo for m in models] if self.engine in PHOTO_IMAGE_ENGINES else []
         photo_prompt = with_models(prompt, models, photos=True) if photos else prompt
         prompt = with_models(prompt, models, photos=False)
+
+        if self.engine == "agy":
+            from faceless_shorts import agy_cli
+            style_config = ART_STYLES.get(self.art_style, ART_STYLES["hyperreal"])
+            full_prompt = f"{photo_prompt if photos else prompt}, {style_config['prompt_suffix']}"
+            portrait = self.height >= self.width
+            key = "|".join(["agy", full_prompt, str(portrait), *map(_file_hash, photos)])
+            cached = os.path.join(self.cache_dir, f"agy_{hashlib.sha1(key.encode()).hexdigest()[:16]}.jpg")
+            if os.path.exists(cached) or agy_cli.generate_image(full_prompt, cached, portrait=portrait, refs=photos):
+                shutil.copyfile(cached, output_path)
+                return output_path
+            if not fallback:
+                return None
+            print("    [!] agy image unavailable, falling back to procedural canvas.")
 
         if self.engine == "gemini":
             from faceless_shorts.integrations import GeminiClient
@@ -116,7 +131,8 @@ class VisualManager:
                     output_path=job["output_path"], topic=job.get("prompt", ""))}
 
         results: Dict[str, str] = {}
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        workers = min(max_workers, 2) if self.engine == "agy" else max_workers
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             for partial in pool.map(_one, jobs):
                 results.update(partial)
         return results

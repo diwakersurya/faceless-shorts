@@ -7,6 +7,7 @@ import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { FileInput } from "@astryxdesign/core/FileInput";
 import { Grid } from "@astryxdesign/core/Grid";
 import { HStack } from "@astryxdesign/core/HStack";
+import { Dialog } from "@astryxdesign/core/Dialog";
 import { Heading } from "@astryxdesign/core/Heading";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { Selector } from "@astryxdesign/core/Selector";
@@ -16,18 +17,42 @@ import { TextArea } from "@astryxdesign/core/TextArea";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import * as stylex from "@stylexjs/stylex";
-import { Clapperboard, ImageIcon, Plus, RefreshCw, Sparkles, Trash2, Upload, Users, Wand2 } from "lucide-react";
+import { ArrowRight, Clapperboard, ExternalLink, ImageIcon, Plus, RefreshCw, Sparkles, Trash2, Upload, Users, Wand2 } from "lucide-react";
 import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "react-router";
 import { modelFields } from "../../shared/schema";
 import { type MyModel, type Options, api } from "../api";
 import { useAddModel, useDeleteModel, useEditModel, useGenerateModel, useMyModels, useReplaceModelPhoto } from "../queries";
+import { ModelLogsButton } from "./ModelTaskLogsModal";
+import { toast } from "../toast";
 import { modelPath, parseModelParam } from "../route";
+import { StickModelsDialog } from "./StickModelsDialog";
 import { VoicePreviewButton } from "./VoicePreviewButton";
 
 const NARROW = "@media (max-width: 920px)";
 const PHOTO_TYPES = "image/jpeg,image/png,image/webp";
 const MAX_PHOTO = 20_000_000;
+const STICK_CHARACTERS = [
+  { value: "default", label: "Classic" },
+  { value: "lady", label: "Lady (dress + curvy ponytail)" },
+  { value: "kid", label: "Kid (smaller + spiky hair)" },
+  { value: "girl", label: "Kid Girl (dress + pigtails)" },
+  { value: "elder", label: "Elder (hair bun)" },
+  { value: "boss", label: "Boss / Executive (blazer + tie)" },
+  { value: "hoodie", label: "Hoodie / Casual" },
+  { value: "chef", label: "Chef (toque hat + apron)" },
+  { value: "doctor", label: "Doctor / Scientist (lab coat)" },
+  { value: "hero", label: "Superhero (flowing cape)" },
+  { value: "royal", label: "Royal (mantle cape)" },
+  { value: "robot", label: "Robot / AI (mechanical + antenna)" },
+];
+const STICK_ACCENTS = ["#E23E34", "#247EB8", "#2C986C", "#A85CC4", "#E08B26", "#1C1C20"];
+const STICK_ACCESSORIES = [
+  "glasses", "sunglasses", "monocle", "mustache", "beard", "mask",
+  "cap", "hat", "crown", "bow", "beanie", "turban", "grad_cap", "helmet", "halo", "horns",
+  "headphones", "tie", "scarf", "bowtie", "stethoscope", "medal",
+];
 
 const s = stylex.create({
   shell: {
@@ -188,6 +213,7 @@ function ModelRosterRow({
             {model.name}
           </Text>
           {model.source === "ai" && <Badge label="AI" variant="info" />}
+          {model.source === "stickman" && <Badge label="Stickman" variant="neutral" />}
         </HStack>
         <Text size="sm" color="secondary" maxLines={1}>
           {kindLabel(options, model.kind)}
@@ -205,7 +231,6 @@ function ModelSheetForm({
   onSaved,
   onDeleted,
   onUseInReel,
-  onOpenSettings,
 }: {
   options: Options;
   folder: string | undefined;
@@ -216,14 +241,15 @@ function ModelSheetForm({
   onOpenSettings: () => void;
 }) {
   const rules = options.myModels;
-  const canAi = Boolean(rules.canGenerateWithAi ?? options.gemini.configured);
+  const canAi = Boolean(options.agy?.available ?? rules.canGenerateWithAi);
   const add = useAddModel();
   const generate = useGenerateModel();
   const edit = useEditModel();
   const replacePhoto = useReplaceModelPhoto();
   const remove = useDeleteModel();
+  const queryClient = useQueryClient();
 
-  const [createMode, setCreateMode] = useState<"ai" | "upload">(canAi ? "ai" : "upload");
+  const [createMode, setCreateMode] = useState<"ai" | "upload" | "stickman">(canAi ? "ai" : "stickman");
   const [name, setName] = useState(model?.name ?? "");
   const [kind, setKind] = useState(model?.kind ?? rules.kinds[0]?.value ?? "man");
   const [style, setStyle] = useState(model?.style ?? "");
@@ -234,11 +260,25 @@ function ModelSheetForm({
   const [preview, setPreview] = useState<string | null>(null);
   const [refinePrompt, setRefinePrompt] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [lightbox, setLightbox] = useState<{ src: string; title: string } | null>(null);
+
+  const [stickChar, setStickChar] = useState(
+    model?.stick?.character ?? (kind === "woman" ? "lady" : kind === "boy" ? "kid" : kind === "girl" ? "girl" : "default"),
+  );
+  const [stickAccent, setStickAccent] = useState(model?.stick?.accent_color ?? STICK_ACCENTS[0]!);
+  const [stickAccessories, setStickAccessories] = useState<string[]>(model?.stick?.accessories ?? []);
+  const [stickUseFace, setStickUseFace] = useState(Boolean(model?.stick?.use_face_photo));
+  const [stickSvgProp, setStickSvgProp] = useState(model?.stick?.svg_prop ?? "");
+  const [savingStick, setSavingStick] = useState(false);
+
+  const toggleStickAccessory = (slug: string) => {
+    setStickAccessories((prev) => (prev.includes(slug) ? prev.filter((x) => x !== slug) : [...prev, slug]));
+  };
 
   const parsed = modelFields(rules).safeParse({ name, kind, description, style, personality, defaultVoice });
   const problem = (field: string) => (parsed.success ? undefined : parsed.error.issues.find((i) => i.path[0] === field)?.message);
 
-  const busy = add.isPending || generate.isPending || edit.isPending || replacePhoto.isPending || remove.isPending;
+  const busy = add.isPending || generate.isPending || edit.isPending || replacePhoto.isPending || remove.isPending || savingStick;
   const aiWorking = generate.isPending || (edit.isPending && Boolean(edit.variables?.fields.regenerate || edit.variables?.fields.editPrompt));
   const needsDescription = !model && createMode === "ai";
   const descriptionMissing = needsDescription && !description.trim();
@@ -246,7 +286,8 @@ function ModelSheetForm({
   const canSubmit =
     parsed.success &&
     !busy &&
-    (model !== null || (createMode === "ai" ? canAi && !descriptionMissing : photo !== null));
+    (model !== null ||
+      (createMode === "stickman" ? true : createMode === "ai" ? canAi && !descriptionMissing : photo !== null));
 
   const voiceChoices = buildVoiceChoices(options);
   const styleChoices = rules.styles ?? [
@@ -288,10 +329,59 @@ function ModelSheetForm({
       }
       return;
     }
+    if (createMode === "stickman") {
+      setSavingStick(true);
+      void api
+        .addStickmanModel({
+          name: parsed.data.name,
+          kind: parsed.data.kind,
+          description: parsed.data.description,
+          personality: parsed.data.personality,
+          defaultVoice: parsed.data.defaultVoice,
+          stick: {
+            character: stickChar,
+            accent_color: stickAccent,
+            accessories: stickAccessories,
+            use_face_photo: false,
+            svg_prop: stickSvgProp.trim(),
+          },
+        })
+        .then((ans) => {
+          queryClient.setQueryData(["models"], ans);
+          const created = ans.models[ans.models.length - 1];
+          toast.ok(`Created stickman model "${parsed.data.name}"`);
+          if (created) onSaved(created);
+        })
+        .catch((e) => toast.bad(e instanceof Error ? e.message : "Could not create stickman model"))
+        .finally(() => setSavingStick(false));
+      return;
+    }
     if (createMode === "ai") {
       generate.mutate(parsed.data, { onSuccess: (ans) => ans.changed && onSaved(ans.changed) });
     } else if (photo) {
       add.mutate({ photo, fields: parsed.data }, { onSuccess: (ans) => ans.changed && onSaved(ans.changed) });
+    }
+  };
+
+  const handleSaveStick = async () => {
+    if (!model) return;
+    setSavingStick(true);
+    try {
+      const ans = await api.updateModelStick(model.id, {
+        character: stickChar,
+        accent_color: stickAccent,
+        accessories: stickAccessories,
+        use_face_photo: stickUseFace,
+        svg_prop: stickSvgProp.trim(),
+      });
+      queryClient.setQueryData(["models"], ans);
+      const updated = ans.models.find((m) => m.id === model.id);
+      toast.ok("Saved stickman representation");
+      if (updated) onSaved(updated);
+    } catch (e) {
+      toast.bad(e instanceof Error ? e.message : "Could not save stickman representation");
+    } finally {
+      setSavingStick(false);
     }
   };
 
@@ -350,19 +440,19 @@ function ModelSheetForm({
               label="Creation method"
               layout="fill"
               value={createMode}
-              onChange={(v) => setCreateMode(v === "upload" ? "upload" : "ai")}
+              onChange={(v) => setCreateMode(v === "upload" ? "upload" : v === "stickman" ? "stickman" : "ai")}
             >
-              <SegmentedControlItem value="ai" label="Create with AI from description" />
-              <SegmentedControlItem value="upload" label="Upload reference photo" />
+              <SegmentedControlItem value="ai" label="AI Portrait (agy)" />
+              <SegmentedControlItem value="upload" label="Upload Photo" />
+              <SegmentedControlItem value="stickman" label="Stickman Only ($0)" />
             </SegmentedControl>
           )}
 
           {!canAi && (createMode === "ai" || model) && (
             <HStack justify="between" align="center" wrap="wrap" gap={2}>
               <Text size="sm" color="secondary">
-                AI portrait creation &amp; refinement requires a Gemini API key in Preferences.
+                Model AI generation runs locally through the <code>agy</code> CLI. Install <code>agy</code> (or set <code>FACELESS_AGY_BIN</code>) to enable it.
               </Text>
-              <Button label="Open Preferences" size="sm" variant="secondary" onClick={onOpenSettings} />
             </HStack>
           )}
 
@@ -372,7 +462,14 @@ function ModelSheetForm({
               <AspectRatio ratio={3 / 4}>
                 <div {...stylex.props(s.portraitBox)}>
                   {shownImage ? (
-                    <img {...stylex.props(s.portraitImg)} src={shownImage} alt={name || "Model portrait"} />
+                    <img
+                      {...stylex.props(s.portraitImg)}
+                      src={shownImage}
+                      alt={name || "Model portrait"}
+                      title="Click to inspect full image"
+                      style={{ cursor: "zoom-in" }}
+                      onClick={() => setLightbox({ src: shownImage, title: `${name || "Model"} — Reference Portrait` })}
+                    />
                   ) : (
                     <div {...stylex.props(s.portraitEmpty)}>
                       {createMode === "ai" ? <Sparkles size={28} /> : <ImageIcon size={28} />}
@@ -440,6 +537,7 @@ function ModelSheetForm({
                         isLoading={edit.isPending && Boolean(edit.variables?.fields.regenerate)}
                         onClick={handleRegeneratePortrait}
                       />
+                      <ModelLogsButton label="Logs" />
                     </HStack>
                     <FileInput
                       label="Or replace with a photo"
@@ -526,9 +624,107 @@ function ModelSheetForm({
                 )}
               </HStack>
 
+              {/* Unified Stickman Representation (every model gets its own stickman look & accessories) */}
+              {(model || createMode === "stickman") && (
+                <Card padding={3}>
+                  <VStack gap={3}>
+                    <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                      <Text size="sm" weight="medium">
+                        Stickman Representation (used automatically in Stickman stories)
+                      </Text>
+                      {model && (
+                        <Button
+                          label="Save Stickman Look"
+                          size="sm"
+                          variant="secondary"
+                          isLoading={savingStick}
+                          onClick={handleSaveStick}
+                        />
+                      )}
+                    </HStack>
+
+                    {kind === "object" ? (
+                      <TextInput
+                        label="Reusable SVG Prop Slug"
+                        value={stickSvgProp}
+                        onChange={setStickSvgProp}
+                        placeholder="e.g. cup, laptop, phone, scooter (from SVG Props Library)"
+                      />
+                    ) : (
+                      <>
+                        <HStack gap={3} wrap="wrap" align="end">
+                          <Selector
+                            label="Stick Silhouette"
+                            options={STICK_CHARACTERS}
+                            value={stickChar}
+                            onChange={(v) => setStickChar(String(v))}
+                          />
+                          {model && model.source !== "stickman" && (
+                            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer", paddingBottom: 8 }}>
+                              <input
+                                type="checkbox"
+                                checked={stickUseFace}
+                                onChange={(e) => setStickUseFace(e.target.checked)}
+                              />
+                              Use model&apos;s photo face on stickman head
+                            </label>
+                          )}
+                        </HStack>
+
+                        <HStack gap={2} align="center" wrap="wrap">
+                          <Text size="sm" color="secondary">Accent:</Text>
+                          {STICK_ACCENTS.map((col) => (
+                            <button
+                              key={col}
+                              type="button"
+                              onClick={() => setStickAccent(col)}
+                              style={{
+                                width: 20,
+                                height: 20,
+                                borderRadius: 999,
+                                backgroundColor: col,
+                                border: stickAccent === col ? "3px solid var(--color-foreground)" : "1px solid var(--color-border)",
+                                cursor: "pointer",
+                              }}
+                              aria-label={col}
+                            />
+                          ))}
+                        </HStack>
+
+                        <VStack gap={1}>
+                          <Text size="sm" color="secondary">Wearable SVG Accessories:</Text>
+                          <HStack gap={1} wrap="wrap">
+                            {STICK_ACCESSORIES.map((acc) => {
+                              const active = stickAccessories.includes(acc);
+                              return (
+                                <button
+                                  key={acc}
+                                  type="button"
+                                  onClick={() => toggleStickAccessory(acc)}
+                                  style={{
+                                    padding: "3px 10px",
+                                    borderRadius: 999,
+                                    fontSize: 12,
+                                    cursor: "pointer",
+                                    border: active ? "1.5px solid var(--studio-accent)" : "1px solid var(--color-border)",
+                                    backgroundColor: active ? "var(--studio-accent-soft)" : "var(--color-background-card)",
+                                  }}
+                                >
+                                  {acc}
+                                </button>
+                              );
+                            })}
+                          </HStack>
+                        </VStack>
+                      </>
+                    )}
+                  </VStack>
+                </Card>
+              )}
+
               {!model && folder && (
                 <Text size="sm" color="secondary">
-                  Saved locally in {folder}. Reference images are only sent to Gemini when you generate portraits or Gemini scenes.
+                  Saved locally in {folder}. Model generation and refinement run locally via agy CLI.
                 </Text>
               )}
 
@@ -539,15 +735,17 @@ function ModelSheetForm({
                       ? photo
                         ? "Save & Replace Photo"
                         : "Save Changes"
-                      : createMode === "ai"
-                        ? "Generate Model with AI"
-                        : "Add Model"
+                      : createMode === "stickman"
+                        ? "Create Stickman Model ($0)"
+                        : createMode === "ai"
+                          ? "Generate Model with AI"
+                          : "Add Model"
                   }
                   type="submit"
                   variant="primary"
-                  icon={model ? undefined : createMode === "ai" ? <Sparkles size={15} /> : <Upload size={15} />}
+                  icon={model ? undefined : createMode === "upload" ? <Upload size={15} /> : <Sparkles size={15} />}
                   isDisabled={!canSubmit}
-                  isLoading={add.isPending || generate.isPending || replacePhoto.isPending || (edit.isPending && !aiWorking)}
+                  isLoading={add.isPending || generate.isPending || replacePhoto.isPending || savingStick || (edit.isPending && !aiWorking)}
                 />
               </HStack>
             </VStack>
@@ -573,6 +771,42 @@ function ModelSheetForm({
           })
         }
       />
+
+      <Dialog isOpen={Boolean(lightbox)} onOpenChange={(open) => !open && setLightbox(null)} width={860}>
+        {lightbox && (
+          <VStack gap={3} style={{ padding: "var(--spacing-4)" }}>
+            <HStack justify="between" align="center" wrap="wrap" gap={2}>
+              <Heading level={3}>{lightbox.title}</Heading>
+              <HStack gap={2}>
+                <a href={lightbox.src} target="_blank" rel="noreferrer" style={{ textDecoration: "none" }}>
+                  <Button label="Open Full Tab" size="sm" variant="ghost" icon={<ExternalLink size={13} />} />
+                </a>
+                <Button label="Close" size="sm" variant="secondary" onClick={() => setLightbox(null)} />
+              </HStack>
+            </HStack>
+            <div
+              style={{
+                width: "100%",
+                maxHeight: "75vh",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: "#101216",
+                borderRadius: 10,
+                border: "1px solid var(--color-border)",
+                overflow: "hidden",
+                padding: 8,
+              }}
+            >
+              <img
+                src={lightbox.src}
+                alt={lightbox.title}
+                style={{ maxWidth: "100%", maxHeight: "72vh", objectFit: "contain", display: "block", borderRadius: 6 }}
+              />
+            </div>
+          </VStack>
+        )}
+      </Dialog>
     </Card>
   );
 }
@@ -595,6 +829,7 @@ export function ModelEditor({
   const folder = modelsQuery.data?.folder;
   const [creatingNew, setCreatingNew] = useState(false);
   const [search, setSearch] = useState("");
+  const [stickLibraryOpen, setStickLibraryOpen] = useState(false);
 
   const selectModel = (id: string | "new" | null) => {
     if (id === "new") {
@@ -625,8 +860,14 @@ export function ModelEditor({
           <Heading level={2}>Models Studio</Heading>
           {list && list.length > 0 && <Badge label={`${list.length}`} variant="neutral" />}
         </HStack>
-        <Button label="New Model" variant="primary" size="sm" icon={<Plus size={14} />} onClick={() => selectModel("new")} />
+        <HStack gap={2} align="center">
+          <Button label="SVG Props Library" variant="secondary" size="sm" icon={<Sparkles size={14} />} onClick={() => setStickLibraryOpen(true)} />
+          <ModelLogsButton label="View agy Logs" />
+          <Button label="New Model" variant="primary" size="sm" icon={<Plus size={14} />} onClick={() => selectModel("new")} />
+        </HStack>
       </HStack>
+
+      <StickModelsDialog open={stickLibraryOpen} onClose={() => setStickLibraryOpen(false)} />
 
       <div {...stylex.props(s.shell)}>
         {/* Left Roster Sidebar */}
@@ -674,16 +915,18 @@ export function ModelEditor({
         </Card>
 
         {/* Right Dedicated Editor */}
-        <ModelSheetForm
-          key={activeModel ? `${activeModel.id}:${activeModel.updated ?? activeModel.created}` : "new"}
-          options={options}
-          folder={folder}
-          model={activeModel}
-          onSaved={(saved) => selectModel(saved.id)}
-          onDeleted={() => selectModel(null)}
-          onUseInReel={onUseInReel}
-          onOpenSettings={onOpenSettings}
-        />
+        <VStack gap={3}>
+          <ModelSheetForm
+            key={activeModel ? `${activeModel.id}:${activeModel.updated ?? activeModel.created}` : "new"}
+            options={options}
+            folder={folder}
+            model={activeModel}
+            onSaved={(saved) => selectModel(saved.id)}
+            onDeleted={() => selectModel(null)}
+            onUseInReel={onUseInReel}
+            onOpenSettings={onOpenSettings}
+          />
+        </VStack>
       </div>
     </VStack>
   );

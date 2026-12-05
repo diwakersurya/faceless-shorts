@@ -468,7 +468,7 @@ export function ManualGeminiStudio({
           <pre {...stylex.props(s.promptBox)}>
             {storyboardId
               ? `# Pull all scene prompts & missing scenes:\ncurl -s ${window.location.origin}/api/storyboards/${storyboardId}/prompts\n\n# Push a generated clip back into Scene 1 (updates UI live):\ncurl -X POST -F "file=@scene_01.mp4" ${window.location.origin}/api/storyboards/${storyboardId}/scenes/1/clip`
-              : "# Save this storyboard first to get its Connector API endpoints."}
+              : "# Save this project first to get its Connector API endpoints."}
           </pre>
         )}
       </div>

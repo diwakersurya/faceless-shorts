@@ -6,7 +6,7 @@ import { IconButton } from "@astryxdesign/core/IconButton";
 import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 import * as stylex from "@stylexjs/stylex";
-import { ArrowLeft, ArrowRight, Copy, Film, Mic, Plus, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, Copy, Film, Mic, Plus, RefreshCw, Trash2 } from "lucide-react";
 import type { RenderRequest, SceneDraft } from "../../shared/schema";
 import type { ProjectAssets } from "../api";
 import { estimateSceneSeconds } from "./StagePreview";
@@ -189,6 +189,8 @@ type Props = {
   onRemove: (index: number) => void;
   onAdd: () => void;
   onOpenReelSettings: () => void;
+  onRegenerateScene?: (index: number) => void;
+  busy?: boolean;
 };
 
 /** Studio filmstrip timeline with scene cards and dedicated audio track bar. */
@@ -205,6 +207,8 @@ export function TimelineStrip({
   onRemove,
   onAdd,
   onOpenReelSettings,
+  onRegenerateScene,
+  busy = false,
 }: Props) {
   const realDurs = assets?.voice?.sceneDurations ?? [];
   const totalSec = assets?.voice?.durationSec ?? scenes.reduce((acc, sc) => acc + estimateSceneSeconds(sc.text), 0);
@@ -278,53 +282,70 @@ export function TimelineStrip({
                         {markedRegen && <Badge label="Updating" variant="warning" />}
                       </HStack>
 
-                      {selected && (
-                        <HStack gap={0.5}>
+                      <HStack gap={0.5}>
+                        {onRegenerateScene && form.videoEngine !== "manual" && (
                           <IconButton
-                            label="Move left"
-                            icon={<ArrowLeft size={12} />}
+                            label={hasMedia ? `Regenerate Scene ${idx + 1}` : `Generate Scene ${idx + 1}`}
+                            tooltip={hasMedia ? "Regenerate this scene clip" : "Generate this scene clip"}
+                            icon={<RefreshCw size={12} />}
                             size="sm"
                             variant="ghost"
-                            isDisabled={idx === 0}
+                            isDisabled={busy}
                             onClick={(e) => {
                               e.stopPropagation();
-                              onMove(idx, -1);
+                              onRegenerateScene(idx);
                             }}
                           />
-                          <IconButton
-                            label="Move right"
-                            icon={<ArrowRight size={12} />}
-                            size="sm"
-                            variant="ghost"
-                            isDisabled={idx === scenes.length - 1}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onMove(idx, 1);
-                            }}
-                          />
-                          <IconButton
-                            label="Duplicate scene"
-                            icon={<Copy size={12} />}
-                            size="sm"
-                            variant="ghost"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onDuplicate(idx);
-                            }}
-                          />
-                          <IconButton
-                            label="Remove scene"
-                            icon={<Trash2 size={12} />}
-                            size="sm"
-                            variant="ghost"
-                            isDisabled={scenes.length <= 1}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onRemove(idx);
-                            }}
-                          />
-                        </HStack>
-                      )}
+                        )}
+                        {selected && (
+                          <>
+                            <IconButton
+                              label="Move left"
+                              icon={<ArrowLeft size={12} />}
+                              size="sm"
+                              variant="ghost"
+                              isDisabled={idx === 0}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onMove(idx, -1);
+                              }}
+                            />
+                            <IconButton
+                              label="Move right"
+                              icon={<ArrowRight size={12} />}
+                              size="sm"
+                              variant="ghost"
+                              isDisabled={idx === scenes.length - 1}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onMove(idx, 1);
+                              }}
+                            />
+                            <IconButton
+                              label="Duplicate scene"
+                              icon={<Copy size={12} />}
+                              size="sm"
+                              variant="ghost"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDuplicate(idx);
+                              }}
+                            />
+                          </>
+                        )}
+                        <IconButton
+                          label="Remove scene"
+                          tooltip="Remove scene from timeline"
+                          icon={<Trash2 size={12} />}
+                          size="sm"
+                          variant="ghost"
+                          isDisabled={scenes.length <= 1}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRemove(idx);
+                          }}
+                        />
+                      </HStack>
                     </HStack>
                   </div>
                 </div>

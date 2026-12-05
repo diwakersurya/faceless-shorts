@@ -98,7 +98,7 @@ class TestLibrary(ModelsTestCase):
 
 class TestEngines(ModelsTestCase):
     def test_which_engines_use_the_photo(self):
-        self.assertEqual(PHOTO_IMAGE_ENGINES, {"gemini"})
+        self.assertEqual(PHOTO_IMAGE_ENGINES, {"agy", "gemini"})
         self.assertEqual(PHOTO_VIDEO_ENGINES, {"gemini", "heygen", "stickman"})
 
     def test_mflux_switches_to_the_edit_command_for_references(self):
@@ -156,6 +156,28 @@ class TestEngines(ModelsTestCase):
         with mock.patch.object(GeminiClient, "generate_image", lambda *a, **k: None):
             self.assertIsNone(visuals.generate_ai_image("x", os.path.join(self.tmp, "w.jpg"), models=[ravi], fallback=False))
 
+    def test_agy_image_engine_uses_photo_refs_and_caches(self):
+        from faceless_shorts import agy_cli
+
+        ravi = my_models.add("Ravi", "man", self.photo, "curly hair")
+        calls = []
+
+        def fake_agy(prompt, output_path, portrait=True, refs=()):
+            calls.append((prompt, portrait, list(refs)))
+            Image.new("RGB", (16, 24), (90, 140, 210)).save(output_path)
+            return output_path
+
+        visuals = VisualManager(cache_dir=os.path.join(self.tmp, "agy_cache"), engine="agy")
+        out1 = os.path.join(self.tmp, "scene1.jpg")
+        out2 = os.path.join(self.tmp, "scene1_again.jpg")
+        with mock.patch.object(agy_cli, "generate_image", fake_agy):
+            self.assertEqual(visuals.generate_ai_image("a cozy chai stall", out1, models=[ravi]), out1)
+            self.assertEqual(visuals.generate_ai_image("a cozy chai stall", out2, models=[ravi]), out2)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][2], [ravi.photo])
+        self.assertIn("reference image 1", calls[0][0])
+        self.assertTrue(os.path.exists(out1) and os.path.exists(out2))
+
     def test_scene_can_name_its_own_models(self):
         ravi = my_models.add("Ravi", "man", self.photo)
         asha = my_models.add("Asha", "woman", self.photo)
@@ -184,22 +206,25 @@ class TestEngines(ModelsTestCase):
 
 class TestAiModels(ModelsTestCase):
     def test_generate_and_refine_model_with_ai(self):
-        # Without a Gemini key, generate refuses cleanly and leaves no partial folder.
-        with self.assertRaises(ValueError) as no_key:
-            my_models.generate("Maya", "woman", "curious detective in a trench coat")
-        self.assertIn("Gemini", str(no_key.exception))
+        from faceless_shorts import agy_cli
+
+        # Without `agy` CLI installed, generate refuses cleanly and leaves no partial folder.
+        with mock.patch.object(agy_cli, "available", lambda: False):
+            with self.assertRaises(ValueError) as no_agy:
+                my_models.generate("Maya", "woman", "curious detective in a trench coat")
+        self.assertIn("agy", str(no_agy.exception))
         self.assertEqual(my_models.all_models(), [])
 
         calls = []
 
-        def fake_gen(self_, prompt, output_path, portrait=True, refs=()):
+        def fake_gen(prompt, output_path, portrait=True, refs=()):
             calls.append((prompt, list(refs)))
             color = (40, 140, 220) if not refs else (220, 80, 60)
             Image.new("RGB", (600, 800), color).save(output_path)
             return output_path
 
-        with mock.patch.object(GeminiClient, "available", staticmethod(lambda: True)), \
-                mock.patch.object(GeminiClient, "generate_image", fake_gen):
+        with mock.patch.object(agy_cli, "available", lambda: True), \
+                mock.patch.object(agy_cli, "generate_image", fake_gen):
             maya = my_models.generate(
                 "Detective Maya",
                 "woman",
@@ -229,6 +254,20 @@ class TestAiModels(ModelsTestCase):
         self.assertIn("Detective Maya", brief)
         self.assertIn("3D animated", brief)
         self.assertIn("sharp, dry humor", brief)
+
+    def test_agy_cli_response_and_path_extraction(self):
+        from faceless_shorts import agy_cli
+
+        self.assertEqual(agy_cli._extract_response_text('{"result": "hello world"}'), "hello world")
+        self.assertEqual(
+            agy_cli._extract_response_text('{"event":"result","result":{"status":"SUCCESS","response":"{\\"ok\\": true}\\n"}}'),
+            '{"ok": true}',
+        )
+        self.assertEqual(agy_cli._extract_json_object('```json\n{"title": "Test"}\n```'), {"title": "Test"})
+        gen_img = os.path.join(self.tmp, "gen_out.png")
+        Image.new("RGB", (128, 128), (120, 180, 90)).save(gen_img)
+        found = agy_cli._find_generated_image_in_text(f"Saved image to {gen_img} successfully.")
+        self.assertEqual(found, gen_img)
 
 
 if __name__ == "__main__":

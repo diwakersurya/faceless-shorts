@@ -17,14 +17,17 @@ export function SettingsDialog({ options, onClose }: { options: Options; onClose
   const [geminiShown, setGeminiShown] = useState(false);
   const [heygenKey, setHeygenKey] = useState("");
   const [heygenShown, setHeygenShown] = useState(false);
+  const savedFolder = options.downloadsFolder || "~/Downloads";
+  const [downloadsFolder, setDownloadsFolder] = useState(savedFolder);
 
-  const payload: { geminiKey?: string; heygenKey?: string } = {};
+  const payload: { geminiKey?: string; heygenKey?: string; downloadsFolder?: string } = {};
   if (geminiKey.trim()) payload.geminiKey = geminiKey;
   if (heygenKey.trim()) payload.heygenKey = heygenKey;
+  if (downloadsFolder.trim() !== savedFolder) payload.downloadsFolder = downloadsFolder.trim() || "~/Downloads";
 
   const parsed = settings.safeParse(payload);
   const problem = (field: string) => (parsed.success ? undefined : parsed.error.issues.find((i) => i.path[0] === field)?.message);
-  const hasChanges = Boolean(geminiKey.trim() || heygenKey.trim());
+  const hasChanges = Boolean(geminiKey.trim() || heygenKey.trim() || downloadsFolder.trim() !== savedFolder);
   const ready = parsed.success && hasChanges && !save.isPending;
 
   const { configured: gConf, source: gSrc, ending: gEnd } = options.gemini;
@@ -118,6 +121,20 @@ export function SettingsDialog({ options, onClose }: { options: Options; onClose
               <Button label="Forget saved HeyGen key" variant="ghost" size="sm" isDisabled={save.isPending} onClick={() => save.mutate({ heygenKey: "" })} />
             </HStack>
           )}
+
+          <InputGroup
+            label="Downloads Folder (Mixamo & Browser Auto-Import)"
+            description="Folder where Chrome saves downloaded Mixamo .fbx motions and clips. Defaults to ~/Downloads."
+          >
+            <TextInput
+              label="Downloads folder"
+              isLabelHidden
+              value={downloadsFolder}
+              onChange={setDownloadsFolder}
+              placeholder="~/Downloads"
+              width="100%"
+            />
+          </InputGroup>
 
           <HStack justify="end" gap={2}>
             <Button label="Close" variant="secondary" onClick={onClose} />

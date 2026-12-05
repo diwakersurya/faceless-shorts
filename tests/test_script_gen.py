@@ -28,11 +28,28 @@ class TestScriptGenerator(unittest.TestCase):
         self.assertTrue("boxing psychology" in script.scenes[0].text.lower())
 
     def test_create_or_get_script(self):
+        from unittest import mock
+        from faceless_shorts import agy_cli
+
         script_fitness = create_or_get_script("fitness")
         self.assertEqual(script_fitness.niche, "fitness")
 
-        script_custom = create_or_get_script("quantum computing")
+        fake_story = {
+            "title": "Quantum Computing in 30 Seconds",
+            "hook": "Imagine a coin that is heads and tails at the same time.",
+            "visual_style": "Warm bright 3D studio",
+            "cast": {"Ela": "friendly young female host"},
+            "scenes": [
+                {"index": i, "speaker": "Ela", "text": f"Scene {i} line about quantum computing.", "visual_prompt": f"Ela explains step {i}", "blender": {"action": "talk_friendly", "camera": "medium", "mood": "studio"}}
+                for i in range(1, 6)
+            ],
+            "cta": "Follow for more!",
+            "tags": ["#quantum", "#shorts"],
+        }
+        with mock.patch.object(agy_cli, "available", lambda: True), mock.patch.object(agy_cli, "write_json", lambda *a, **kw: fake_story):
+            script_custom = create_or_get_script("quantum computing")
         self.assertEqual(len(script_custom.scenes), 5)
+        self.assertEqual(script_custom.scenes[0].blender["action"], "talk_friendly")
 
     def test_multilingual_script_creation(self):
         script_hi = DynamicScriptBuilder.build("कसरत", language="hi")

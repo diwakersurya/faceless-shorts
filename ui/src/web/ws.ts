@@ -1,10 +1,11 @@
 // Live WebSocket link to the server: pushes render progress, logs, queue, library, models, and settings updates.
-import type { Job, MyModels, QueuedJob, WatcherStatus } from "./api";
+import type { Job, ModelTask, MyModels, QueuedJob, WatcherStatus } from "./api";
 import { handleJobSnapshot, queryClient } from "./queries";
 import { toast } from "./toast";
 
 type ServerEvent =
   | { type: "job"; job: Job | null; queue: QueuedJob[] }
+  | { type: "model_task"; task: ModelTask | null }
   | { type: "videos" }
   | { type: "models"; data: MyModels }
   | { type: "storyboards" }
@@ -40,6 +41,8 @@ export function connectSocket() {
     if (msg.type === "job") {
       handleJobSnapshot({ job: msg.job, queue: msg.queue });
       queryClient.setQueryData(["job"], { job: msg.job, queue: msg.queue });
+    } else if (msg.type === "model_task") {
+      queryClient.setQueryData(["model-task"], msg.task);
     } else if (msg.type === "videos") {
       void queryClient.invalidateQueries({ queryKey: ["videos"] });
     } else if (msg.type === "models") {
